@@ -145,7 +145,7 @@ jobs:
             if [ "$code" = "200" ]; then exit 0; fi
             sleep 2
           done
-          echo "container did not become ready"
+          echo "container did not become ready after $attempt attempts"
           docker logs flownotes-ci
           exit 1
 
