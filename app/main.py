@@ -32,12 +32,17 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import database, file_ops, users, welcome
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+# Read once: the shell never changes while the process runs, and re-reading 21 kB on every
+# page load showed up next to the SQLite work the same request already does.
+_APP_SHELL = (TEMPLATE_DIR / "index.html").read_text(encoding="utf-8")
 
 # Sync endpoints run in anyio's worker threads. The default limit is 40, and every scrypt
 # verification inside one of them needs ~16 MiB, so a burst of sign-ins would multiply that;
@@ -225,25 +230,62 @@ app = FastAPI(
     openapi_url=None,
 )
 
+# Already-compressed payloads gain nothing from gzip, and re-encoding a 20 MB image would
+# burn CPU for every download, so those paths bypass the middleware.
+_NOT_WORTH_COMPRESSING = ("/uploads/", "/api/export")
 
-@app.middleware("http")
-async def security_headers(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    # Static files keep their ETag, so revalidation is cheap; but they must be revalidated or
-    # an upgraded client would keep running the previous CSS/JS from its cache.
-    if request.url.path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-cache"
-    # Make the browser enforce same-origin only: the last line of defence for offline use.
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' data: blob:; "
-        "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-        "connect-src 'self'; font-src 'self'; object-src 'none'; "
-        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    )
-    return response
+
+class TextGZipMiddleware(GZipMiddleware):
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith(_NOT_WORTH_COMPRESSING):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+class SecurityHeadersMiddleware:
+    """Set the security headers on every response.
+
+    Pure ASGI rather than @app.middleware("http"): BaseHTTPMiddleware wraps every call in its
+    own task and stream, which cost about a millisecond per request — as much as the handler.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        is_static = scope["path"].startswith("/static/")
+
+        async def send_with_headers(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "no-referrer"
+                # Static files keep their ETag, so revalidation is cheap; but they must be
+                # revalidated or an upgraded client would keep running the previous CSS/JS.
+                if is_static:
+                    headers["Cache-Control"] = "no-cache"
+                # Make the browser enforce same-origin only: the last line of defence.
+                headers["Content-Security-Policy"] = (
+                    "default-src 'self'; img-src 'self' data: blob:; "
+                    "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+                    "connect-src 'self'; font-src 'self'; object-src 'none'; "
+                    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+                )
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+# The editor bundle alone is 574 kB and app.css/app.js/i18n.js add another 150 kB; the page
+# shell and the JSON API are text as well. Level 6 is the usual speed/ratio knee.
+app.add_middleware(TextGZipMiddleware, minimum_size=500, compresslevel=6)
+# Added last, so it is the outermost layer: every response, compressed or not, carries these.
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 def _current_user(request: Request) -> users.User | None:
@@ -773,8 +815,7 @@ def change_password(payload: PasswordPayload, user: users.User = Depends(require
 def _app_html(view: str) -> str:
     """Serve the app shell with its initial view baked into <html>, so a deep link to /settings
     never paints the notes layout first. Both URLs share one document and one set of scripts."""
-    html = (TEMPLATE_DIR / "index.html").read_text(encoding="utf-8")
-    return html.replace('data-view="notes"', f'data-view="{view}"', 1)
+    return _APP_SHELL.replace('data-view="notes"', f'data-view="{view}"', 1)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -893,7 +934,10 @@ def _maybe_sync(owner: str, max_age: float = 2.0) -> None:
 @api.get("/tree")
 def api_tree(user: users.User = Depends(require_user)):
     _maybe_sync(user.username)
-    return {"tree": file_ops.get_tree(file_ops.user_root(user.username))}
+    # Serialised straight to JSON: the tree is the largest payload the app builds, and
+    # FastAPI's jsonable_encoder was walking every node (5 ms for a few hundred notes)
+    # before json.dumps got the same data.
+    return JSONResponse({"tree": file_ops.get_tree(file_ops.user_root(user.username))})
 
 
 @api.get("/note")

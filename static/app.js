@@ -79,6 +79,7 @@ const state = {
   searchTimer: null,
   searchResults: [],
   searchIndex: -1,
+  searchAbort: null,
   pendingMarkdown: null,
   // Text sent by the hidden-tab keepalive flush; its response is unreadable, so the outcome
   // is confirmed by comparing the stored note when the tab becomes visible again.
@@ -502,6 +503,20 @@ function highlightCurrent() {
   });
 }
 
+/**
+ * Reflect state.expanded on the rows that are already in the DOM. Rebuilding the whole tree
+ * for a folder toggle or for opening a note created a few thousand elements per click; the
+ * nodes never change, only their open state does, which CSS reads from one class.
+ */
+function applyExpanded() {
+  els.tree.querySelectorAll(".tree-node").forEach((node) => {
+    const open = state.expanded.has(node.dataset.path);
+    node.classList.toggle("is-open", open);
+    const row = node.firstElementChild;
+    if (row) row.setAttribute("aria-expanded", String(open));
+  });
+}
+
 async function refreshTree() {
   const data = await apiJson("/api/tree");
   state.tree = Array.isArray(data.tree) ? data.tree : [];
@@ -582,7 +597,7 @@ async function openNote(path) {
     els.canvas.classList.add("has-note");
     expandAncestors(path);
     renderBreadcrumb(path);
-    renderTree();
+    applyExpanded();
     highlightCurrent();
     setStatus("saved");
     localStorage.setItem(scopedKey("last-note"), path);
@@ -850,10 +865,20 @@ async function deleteEntry(row) {
 }
 
 function toggleFolder(path) {
-  if (state.expanded.has(path)) state.expanded.delete(path);
-  else state.expanded.add(path);
+  const expanded = !state.expanded.has(path);
+  if (expanded) state.expanded.add(path);
+  else state.expanded.delete(path);
   persistExpanded();
-  renderTree();
+  // Only this node's open state changes, so touch only this node.
+  const node = Array.from(els.tree.querySelectorAll(".tree-node")).find(
+    (element) => element.dataset.path === path,
+  );
+  if (!node) {
+    renderTree();
+    return;
+  }
+  node.classList.toggle("is-open", expanded);
+  node.firstElementChild?.setAttribute("aria-expanded", String(expanded));
 }
 
 /* ---------- Ctrl+K search ---------- */
@@ -903,12 +928,21 @@ async function runSearch(query) {
     renderSearchHint(t("search.hint"));
     return;
   }
+  // Only the newest keystroke matters: drop the request still in flight instead of letting a
+  // slow answer paint results for text the box no longer holds.
+  state.searchAbort?.abort();
+  const controller = new AbortController();
+  state.searchAbort = controller;
   try {
-    const data = await apiJson(`/api/search?q=${encodeURIComponent(query)}`);
+    const data = await apiJson(`/api/search?q=${encodeURIComponent(query)}`, {
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted) return;
     state.searchResults = Array.isArray(data.results) ? data.results : [];
     state.searchIndex = state.searchResults.length > 0 ? 0 : -1;
     renderSearchResults(query);
   } catch (error) {
+    if (controller.signal.aborted) return;
     renderSearchHint(error.message);
   }
 }
@@ -940,6 +974,9 @@ function openSearch() {
 
 function closeSearch() {
   els.searchDialog.hidden = true;
+  // A search still in flight has nowhere to land now.
+  state.searchAbort?.abort();
+  state.searchAbort = null;
 }
 
 /* ---------- Language and theme ---------- */

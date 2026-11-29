@@ -136,7 +136,13 @@ def is_displayable_name(name: str) -> bool:
     return not _CONTROL_CHARS.search(name)
 
 
-def _scan(folder: Path, root: Path) -> list[dict]:
+def _scan(folder: Path, prefix: str) -> list[dict]:
+    """Walk one folder level; ``prefix`` is the folder's path relative to the user root.
+
+    The relative path is assembled from the parent's instead of being recomputed with
+    Path.resolve()/relative_to() per entry: those two calls were 80% of the time a
+    folder with a few hundred notes took to render.
+    """
     dirs: list[dict] = []
     files: list[dict] = []
     try:
@@ -148,22 +154,23 @@ def _scan(folder: Path, root: Path) -> list[dict]:
         # Skip hidden files and symlinks: a symlink may point at someone else's directory.
         if entry.name.startswith(".") or not is_displayable_name(entry.name) or entry.is_symlink():
             continue
+        relative = f"{prefix}/{entry.name}" if prefix else entry.name
         try:
             if entry.is_dir(follow_symlinks=False):
                 dirs.append(
                     {
                         "name": entry.name,
-                        "path": _rel_of(Path(entry.path), root),
+                        "path": relative,
                         "type": "folder",
                         "mtime": int(entry.stat(follow_symlinks=False).st_mtime),
-                        "children": _scan(Path(entry.path), root),
+                        "children": _scan(Path(entry.path), relative),
                     }
                 )
             elif entry.is_file(follow_symlinks=False) and _is_note_name(entry.name):
                 files.append(
                     {
                         "name": entry.name,
-                        "path": _rel_of(Path(entry.path), root),
+                        "path": relative,
                         "type": "file",
                         "mtime": int(entry.stat(follow_symlinks=False).st_mtime),
                     }
@@ -180,22 +187,46 @@ def get_tree(root: Path) -> list[dict]:
     """Recursive tree: folders first, siblings sorted by name."""
     if not root.exists():
         return []
-    return _scan(root, root)
+    return _scan(root, "")
 
 
 def list_note_paths(root: Path) -> list[str]:
     """Relative paths of every .md file; skips hidden entries and symlinks, matching get_tree."""
+    return sorted(relative for relative, _mtime, _size in iter_note_stats(root))
+
+
+def iter_note_stats(root: Path) -> list[tuple[str, float, int]]:
+    """(relative path, mtime, size) for every note, in one scandir walk.
+
+    The index sync used to call Path.rglob() and then build and resolve a Path per hit;
+    the directory listing from scandir already carries the type and stat, so one walk
+    covers what rglob plus per-file stat did in three separate passes.
+    """
     if not root.exists():
         return []
-    paths: list[str] = []
-    for path in root.rglob(f"*{NOTE_SUFFIX}"):
-        if not path.is_file() or path.is_symlink():
+    found: list[tuple[str, float, int]] = []
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        folder, prefix = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
             continue
-        relative = path.relative_to(root)
-        if any(part.startswith(".") or not is_displayable_name(part) for part in relative.parts):
-            continue
-        paths.append(relative.as_posix())
-    return sorted(paths)
+        for entry in entries:
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            if not is_displayable_name(entry.name):
+                continue
+            relative = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), relative))
+                elif entry.is_file(follow_symlinks=False) and _is_note_name(entry.name):
+                    stat = entry.stat(follow_symlinks=False)
+                    found.append((relative, stat.st_mtime, stat.st_size))
+            except OSError:
+                continue
+    return found
 
 
 def normalize_note_path(rel_path: str) -> str:

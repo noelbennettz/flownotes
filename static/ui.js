@@ -58,8 +58,9 @@ export function watchSystemTheme(onChange) {
   return () => query.removeEventListener("change", handler);
 }
 
-export async function apiFetch(path, { method = "GET", body, headers } = {}) {
+export async function apiFetch(path, { method = "GET", body, headers, signal } = {}) {
   const init = { method, headers: { ...(headers || {}) } };
+  if (signal) init.signal = signal;
   if (body instanceof FormData) {
     init.body = body;
   } else if (body !== undefined) {

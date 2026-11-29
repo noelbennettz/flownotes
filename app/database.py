@@ -21,6 +21,54 @@ MAX_RESULTS = 20
 SNIPPET_TOKENS = 14
 
 _lock = threading.RLock()
+# One connection per worker thread, kept for the life of the process. Opening and closing a
+# connection per query cost ~9 ms of a 2 KB save: closing a WAL database checkpoints it, so
+# every save paid for a checkpoint. The app is one process with one write lock, so a
+# thread-local connection keeps the same serialisation with none of the churn.
+_local = threading.local()
+
+
+def _chmod_private() -> None:
+    """The index holds note text, so keep it as private as the notes (0600, WAL included)."""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            Path(f"{DB_PATH}{suffix}").chmod(0o600)
+        except OSError:
+            pass
+
+
+def _connection() -> sqlite3.Connection:
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        return conn
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    # A 1 MiB page cache is enough for a note index and keeps the transient allocation (and
+    # the RSS high-water mark) small.
+    conn.execute("PRAGMA cache_size=-1024")
+    _local.conn = conn
+    _local.chmodded = False
+    _chmod_private()
+    return conn
+
+
+@contextmanager
+def connect():
+    conn = _connection()
+    try:
+        yield conn
+        conn.commit()
+        if not _local.chmodded:
+            # -wal/-shm appear with the first write, so they can be missed at connect time.
+            _chmod_private()
+            _local.chmodded = True
+    except BaseException:
+        conn.rollback()
+        raise
+
 
 SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -38,29 +86,6 @@ CREATE TABLE IF NOT EXISTS notes_state (
     PRIMARY KEY (owner, path)
 );
 """
-
-
-@contextmanager
-def connect():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        # One connection per operation: a 1 MiB page cache is enough for a note index and keeps
-        # the transient allocation (and the RSS high-water mark) small.
-        conn.execute("PRAGMA cache_size=-1024")
-        yield conn
-        conn.commit()
-    finally:
-        # The index holds note text, so keep it as private as the notes
-        # themselves (0600, including the WAL and shared-memory files).
-        for suffix in ("", "-wal", "-shm"):
-            try:
-                Path(f"{DB_PATH}{suffix}").chmod(0o600)
-            except OSError:
-                pass
-        conn.close()
 
 
 def _has_owner_column(conn: sqlite3.Connection) -> bool:
@@ -187,34 +212,17 @@ def rename_path_index(owner: str, old_path: str, new_path: str) -> None:
             (owner, old_path, f"{old_prefix}%"),
         )
         root = file_ops.user_root(owner)
-        if root.exists():
-            for abs_path in root.rglob(f"*{file_ops.NOTE_SUFFIX}"):
-                if abs_path.is_symlink() or not abs_path.is_file():
-                    continue
-                rel = abs_path.relative_to(root).as_posix()
-                if rel == new_path or rel.startswith(new_prefix):
-                    _store_state(conn, owner, rel)
+        for rel, _mtime, _size in file_ops.iter_note_stats(root):
+            if rel == new_path or rel.startswith(new_prefix):
+                _store_state(conn, owner, rel)
 
 
 def sync_all_from_disk(owner: str) -> dict[str, int]:
     """Compare one user's disk with the index; returns updated/removed counts."""
     root = file_ops.user_root(owner)
-    disk: dict[str, tuple[float, int]] = {}
-    if root.exists():
-        for abs_path in root.rglob(f"*{file_ops.NOTE_SUFFIX}"):
-            if abs_path.is_symlink() or not abs_path.is_file():
-                continue
-            relative = abs_path.relative_to(root)
-            if any(
-                part.startswith(".") or not file_ops.is_displayable_name(part)
-                for part in relative.parts
-            ):
-                continue
-            try:
-                stat = abs_path.stat()
-            except OSError:
-                continue
-            disk[relative.as_posix()] = (stat.st_mtime, stat.st_size)
+    disk: dict[str, tuple[float, int]] = {
+        relative: (mtime, size) for relative, mtime, size in file_ops.iter_note_stats(root)
+    }
 
     updated = 0
     removed = 0
