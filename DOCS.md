@@ -125,8 +125,9 @@ the `.md` files are always complete because writes go through a temporary file a
 `notes_fts` is an FTS5 table with `unicode61` tokenisation and the columns
 `owner, path, title, content`; `notes_state` stores `(owner, path, mtime, size)`.
 
-- `GET /api/tree` and `GET /api/search` trigger an incremental sync (at most once every two
-  seconds per account), so editing files over SSH shows up without a restart.
+- A background task re-walks the folders of accounts that have been used in the last five
+  minutes, once every two seconds, so editing files over SSH shows up without a restart and
+  without a request paying for the walk. Idle accounts are skipped.
 - `POST /api/resync` forces a full comparison and reports how many notes were updated or
   removed.
 - `init_db()` drops and recreates both tables if an older schema without `owner` is found. The
@@ -163,6 +164,11 @@ note. `localStorage` (`flownotes:last-note:<account>`) only backs up a bare `/`,
 state is per browser as well (`flownotes:expanded:<account>`). A note that has been renamed or
 deleted since the link was made falls back to the first note in the tree.
 
+The sidebar only builds the rows of folders that are open, so a workspace with thousands of
+notes keeps a few hundred elements in the page instead of one per note; a folder is filled in the
+first time it is opened. Folders that were open last time are open again, and the tree request is
+revalidated with an `ETag`, so an unchanged tree costs no payload and no rendering.
+
 Seven locales: English, Traditional Chinese, Simplified Chinese, Arabic, French, Russian and
 Spanish. The choice is stored in `localStorage` (`flownotes:lang`) and applies to the login and
 setup pages too. Themes (`flownotes:theme`: light, dark, system) and accent tones
@@ -187,7 +193,7 @@ cookie. Payloads are JSON; errors are `{"detail": "…"}` with a matching status
 | GET | `/api/me` | — | Current account |
 | POST | `/api/me/password` | `{current_password, new_password}` | Bumps `token_version`, re-issues the cookie |
 | POST | `/api/me/logout-all` | — | Bumps `token_version`: every session ends, including the caller's |
-| GET | `/api/tree` | — | Nested `{name, path, type, mtime, children}` |
+| GET | `/api/tree` | — | Nested `{name, path, type, children}`; `ETag`, answers `304` while the tree is unchanged |
 | GET | `/api/note` | `?path=` | `{path, content, version}` |
 | GET | `/api/note/meta` | `?path=` | `{path, version, mtime, size}`; no body |
 | POST | `/api/note` | `{path, content}` | Creates; `409` if it exists |

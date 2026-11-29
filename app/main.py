@@ -7,8 +7,10 @@ SQLite is only a rebuildable index.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
+import json
 import os
 import secrets
 import shutil
@@ -16,12 +18,23 @@ import sqlite3
 import tempfile
 import time
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from anyio import open_file, to_thread
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -89,7 +102,34 @@ FAIL_IP_LIMIT = 30  # failed sign-ins per address, so spraying account names doe
 MAX_THROTTLE_KEYS = 2048  # rotating account names must not grow the map without bound
 _failed_logins: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 
-_last_sync: dict[str, float] = {}
+# Accounts that made a request recently. The background sync only walks those folders, so an
+# idle account does not cost a full tree walk every couple of seconds.
+SYNC_INTERVAL = 2.0
+SYNC_ACTIVE_WINDOW = 300.0
+_active_owners: dict[str, float] = {}
+
+# Serialised trees, keyed by account: (directory stamp, body, ETag). A request that presents a
+# matching ETag gets a 304 and the browser keeps the tree it already has, so a reload or a
+# rename-then-refresh costs one cheap directory walk instead of a full serialisation.
+TREE_CACHE_MAX = 16
+_tree_cache: dict[str, tuple[str, bytes, str]] = {}
+
+
+def _tree_body(owner: str) -> tuple[bytes, str]:
+    """The account's tree as JSON plus its ETag, reusing the last body while it still matches."""
+    root = file_ops.user_root(owner)
+    # Stamp first, tree second: a change landing between the two makes the cached body newer
+    # than its stamp, so the next request rebuilds instead of hiding the change.
+    stamp = file_ops.tree_stamp(root)
+    cached = _tree_cache.get(owner)
+    if cached is not None and cached[0] == stamp:
+        return cached[1], cached[2]
+    body = json.dumps({"tree": file_ops.get_tree(root)}, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+    if len(_tree_cache) >= TREE_CACHE_MAX and owner not in _tree_cache:
+        _tree_cache.pop(next(iter(_tree_cache)))
+    _tree_cache[owner] = (stamp, body, etag)
+    return body, etag
 
 
 def _load_secret_key() -> str:
@@ -197,6 +237,27 @@ def _first_admin() -> str | None:
     return admins[0].username if admins else None
 
 
+async def _sync_loop() -> None:
+    """Walk the recently-used accounts' folders every couple of seconds, off the request path.
+
+    The index has to notice edits made over SSH or by a sync tool, but doing that walk inside
+    whichever request came first after the interval put a burst of filesystem work on a user's
+    latency. Idle accounts are skipped: nothing is watching them.
+    """
+    while True:
+        await asyncio.sleep(SYNC_INTERVAL)
+        now = time.monotonic()
+        owners = [
+            owner for owner, seen in _active_owners.items() if now - seen < SYNC_ACTIVE_WINDOW
+        ]
+        for owner in owners:
+            try:
+                await to_thread.run_sync(partial(database.sync_all_from_disk, owner))
+            except (OSError, RuntimeError):
+                # A folder that vanished or a database hiccup: try again next tick.
+                continue
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     to_thread.current_default_thread_limiter().total_tokens = MAX_WORKER_THREADS
@@ -218,7 +279,13 @@ async def lifespan(_app: FastAPI):
         for user in users.list_users():
             ensure_user_dir(user.username)
             database.sync_all_from_disk(user.username)
-    yield
+    syncer = asyncio.create_task(_sync_loop())
+    try:
+        yield
+    finally:
+        syncer.cancel()
+        with suppress(asyncio.CancelledError):
+            await syncer
 
 
 app = FastAPI(
@@ -308,6 +375,9 @@ def require_user(request: Request) -> users.User:
     user = _current_user(request)
     if user is None:
         raise HTTPException(status_code=401, detail="Please sign in")
+    # Touched here rather than per endpoint: every signed-in request means somebody is looking
+    # at this account, and that is what the background sync uses to decide whose folder to walk.
+    _active_owners[user.username] = time.monotonic()
     return user
 
 
@@ -893,7 +963,8 @@ def admin_delete_user(username: str, admin: users.User = Depends(require_admin))
         trash = users.delete_user(username)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
-    _last_sync.pop(username.strip().lower(), None)
+    _active_owners.pop(username.strip().lower(), None)
+    _tree_cache.pop(username.strip().lower(), None)
     return {"ok": True, "trash": trash}
 
 
@@ -919,25 +990,15 @@ class RenamePayload(BaseModel):
     new_path: str = ""
 
 
-def _maybe_sync(owner: str, max_age: float = 2.0) -> None:
-    """Keep the index in step with external edits (SSH, sync tools); at most once per 2 s."""
-    now = time.time()
-    if now - _last_sync.get(owner, 0.0) < max_age:
-        return
-    _last_sync[owner] = now
-    try:
-        database.sync_all_from_disk(owner)
-    except OSError:
-        pass
-
-
 @api.get("/tree")
-def api_tree(user: users.User = Depends(require_user)):
-    _maybe_sync(user.username)
-    # Serialised straight to JSON: the tree is the largest payload the app builds, and
-    # FastAPI's jsonable_encoder was walking every node (5 ms for a few hundred notes)
-    # before json.dumps got the same data.
-    return JSONResponse({"tree": file_ops.get_tree(file_ops.user_root(user.username))})
+def api_tree(request: Request, user: users.User = Depends(require_user)):
+    """The whole tree, cached until its directory stamp changes, and revalidatable by ETag."""
+    body, etag = _tree_body(user.username)
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if request.headers.get("if-none-match") == etag:
+        # The browser keeps the tree it has: no body, no JSON parsing, no DOM work.
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @api.get("/note")
@@ -1100,7 +1161,6 @@ async def api_upload(file: UploadFile = File(...), user: users.User = Depends(re
 def api_search(
     q: str = Query(default="", max_length=200), user: users.User = Depends(require_user)
 ):
-    _maybe_sync(user.username)
     return {"query": q, "results": database.search_notes(user.username, q)}
 
 
@@ -1110,7 +1170,6 @@ def api_resync(user: users.User = Depends(require_user)):
         stats = database.sync_all_from_disk(user.username)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
-    _last_sync[user.username] = time.time()
     return {"ok": True, **stats}
 
 

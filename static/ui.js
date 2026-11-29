@@ -58,7 +58,7 @@ export function watchSystemTheme(onChange) {
   return () => query.removeEventListener("change", handler);
 }
 
-export async function apiFetch(path, { method = "GET", body, headers, signal } = {}) {
+export async function apiFetch(path, { method = "GET", body, headers, signal, allow304 = false } = {}) {
   const init = { method, headers: { ...(headers || {}) } };
   if (signal) init.signal = signal;
   if (body instanceof FormData) {
@@ -69,6 +69,8 @@ export async function apiFetch(path, { method = "GET", body, headers, signal } =
   }
 
   const response = await fetch(path, init);
+  // Callers that revalidate with If-None-Match get the bare 304 back.
+  if (response.status === 304 && allow304) return response;
   if (response.status === 401) {
     window.location.href = "/login";
     throw new Error(t("error.unauthorized"));

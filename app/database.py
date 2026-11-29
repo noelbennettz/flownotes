@@ -195,30 +195,54 @@ def rename_path_index(owner: str, old_path: str, new_path: str) -> None:
         return
     with _lock, connect() as conn:
         rows = conn.execute(
-            "SELECT path, title, content FROM notes_fts WHERE owner = ? AND (path = ? OR path LIKE ?)",
+            "SELECT rowid, path, title, content FROM notes_fts "
+            "WHERE owner = ? AND (path = ? OR path LIKE ?)",
             (owner, old_path, f"{old_prefix}%"),
         ).fetchall()
-        for row in rows:
-            mapped = (
-                new_path + row["path"][len(old_path) :] if row["path"] != old_path else new_path
+        if rows:
+            conn.executemany(
+                "DELETE FROM notes_fts WHERE rowid = ?", [(row["rowid"],) for row in rows]
             )
-            _delete_rows(conn, owner, row["path"])
-            conn.execute(
+            conn.executemany(
                 "INSERT INTO notes_fts (owner, path, title, content) VALUES (?, ?, ?, ?)",
-                (owner, mapped, row["title"], row["content"]),
+                [
+                    (
+                        owner,
+                        (
+                            new_path + row["path"][len(old_path) :]
+                            if row["path"] != old_path
+                            else new_path
+                        ),
+                        row["title"],
+                        row["content"],
+                    )
+                    for row in rows
+                ],
             )
         conn.execute(
             "DELETE FROM notes_state WHERE owner = ? AND (path = ? OR path LIKE ?)",
             (owner, old_path, f"{old_prefix}%"),
         )
         root = file_ops.user_root(owner)
-        for rel, _mtime, _size in file_ops.iter_note_stats(root):
-            if rel == new_path or rel.startswith(new_prefix):
-                _store_state(conn, owner, rel)
+        states = [
+            (owner, rel, mtime, size)
+            for rel, mtime, size in file_ops.iter_note_stats(root)
+            if rel == new_path or rel.startswith(new_prefix)
+        ]
+        if states:
+            conn.executemany(
+                "INSERT INTO notes_state (owner, path, mtime, size) VALUES (?, ?, ?, ?)", states
+            )
 
 
 def sync_all_from_disk(owner: str) -> dict[str, int]:
-    """Compare one user's disk with the index; returns updated/removed counts."""
+    """Compare one user's disk with the index; returns updated/removed counts.
+
+    Everything is done in bulk: one walk for the disk side, then batched deletes and inserts,
+    with the FTS rowid scan only when something actually changed. A cold index of a few
+    thousand notes used to spend its time on a per-note SELECT/DELETE pair and a second stat()
+    of every file.
+    """
     root = file_ops.user_root(owner)
     disk: dict[str, tuple[float, int]] = {
         relative: (mtime, size) for relative, mtime, size in file_ops.iter_note_stats(root)
@@ -233,25 +257,52 @@ def sync_all_from_disk(owner: str) -> dict[str, int]:
                 "SELECT path, mtime, size FROM notes_state WHERE owner = ?", (owner,)
             )
         }
-        for path, meta in disk.items():
-            if indexed.get(path) == meta:
-                continue
+        gone = [path for path in indexed if path not in disk]
+        changed = [path for path, meta in disk.items() if indexed.get(path) != meta]
+
+        if gone or changed:
+            # Scanning the account's FTS rows for rowids only happens when something changed;
+            # the ordinary "nothing to do" sync never touches the full-text table.
+            rowids = {
+                row["path"]: row["rowid"]
+                for row in conn.execute(
+                    "SELECT rowid, path FROM notes_fts WHERE owner = ?", (owner,)
+                )
+            }
+            stale = [rowids[path] for path in gone + changed if path in rowids]
+            if stale:
+                conn.executemany(
+                    "DELETE FROM notes_fts WHERE rowid = ?", [(rowid,) for rowid in stale]
+                )
+        if gone:
+            conn.executemany(
+                "DELETE FROM notes_state WHERE owner = ? AND path = ?",
+                [(owner, path) for path in gone],
+            )
+            removed = len(gone)
+
+        rows: list[tuple[str, str, str, str]] = []
+        states: list[tuple[str, str, float, int]] = []
+        for path in changed:
             try:
                 content = (root / path).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            _delete_rows(conn, owner, path)
-            conn.execute(
-                "INSERT INTO notes_fts (owner, path, title, content) VALUES (?, ?, ?, ?)",
-                (owner, path, _derive_title(path, content), content),
+            rows.append((owner, path, _derive_title(path, content), content))
+            mtime, size = disk[path]
+            states.append((owner, path, mtime, size))
+        if rows:
+            conn.executemany(
+                "INSERT INTO notes_fts (owner, path, title, content) VALUES (?, ?, ?, ?)", rows
             )
-            _store_state(conn, owner, path)
-            updated += 1
-        for path in indexed:
-            if path not in disk:
-                _delete_rows(conn, owner, path)
-                conn.execute("DELETE FROM notes_state WHERE owner = ? AND path = ?", (owner, path))
-                removed += 1
+            conn.executemany(
+                """
+                INSERT INTO notes_state (owner, path, mtime, size) VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner, path) DO UPDATE SET mtime = excluded.mtime, size = excluded.size
+                """,
+                states,
+            )
+            updated = len(rows)
     return {"updated": updated, "removed": removed}
 
 

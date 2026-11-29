@@ -141,7 +141,8 @@ def _scan(folder: Path, prefix: str) -> list[dict]:
 
     The relative path is assembled from the parent's instead of being recomputed with
     Path.resolve()/relative_to() per entry: those two calls were 80% of the time a
-    folder with a few hundred notes took to render.
+    folder with a few hundred notes took to render. Only the type is needed, and scandir
+    answers that from the directory entry, so nothing is stat()ed here.
     """
     dirs: list[dict] = []
     files: list[dict] = []
@@ -162,19 +163,11 @@ def _scan(folder: Path, prefix: str) -> list[dict]:
                         "name": entry.name,
                         "path": relative,
                         "type": "folder",
-                        "mtime": int(entry.stat(follow_symlinks=False).st_mtime),
                         "children": _scan(Path(entry.path), relative),
                     }
                 )
             elif entry.is_file(follow_symlinks=False) and _is_note_name(entry.name):
-                files.append(
-                    {
-                        "name": entry.name,
-                        "path": relative,
-                        "type": "file",
-                        "mtime": int(entry.stat(follow_symlinks=False).st_mtime),
-                    }
-                )
+                files.append({"name": entry.name, "path": relative, "type": "file"})
         except OSError:
             continue
 
@@ -188,6 +181,46 @@ def get_tree(root: Path) -> list[dict]:
     if not root.exists():
         return []
     return _scan(root, "")
+
+
+def tree_stamp(root: Path) -> str:
+    """Fingerprint of the tree's shape, without touching a single note.
+
+    A folder's mtime changes whenever an entry inside it is created, renamed or deleted, and
+    the note/dir counts catch the case where two changes land inside the same mtime tick. Two
+    equal stamps mean the tree a caller cached earlier is still the tree on disk; a note that
+    is only edited (same name, same place) is correctly not a difference here.
+    """
+    digest = hashlib.sha256()
+    stack: list[tuple[Path, str]] = [(root, "")]
+    parts: list[str] = []
+    while stack:
+        folder, prefix = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        dirs = notes = 0
+        for entry in entries:
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            if not is_displayable_name(entry.name):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                dirs += 1
+                relative = f"{prefix}/{entry.name}" if prefix else entry.name
+                stack.append((Path(entry.path), relative))
+            elif _is_note_name(entry.name):
+                notes += 1
+        try:
+            mtime = folder.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        parts.append(f"{prefix}\0{mtime}\0{dirs}\0{notes}")
+    for part in sorted(parts):
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def list_note_paths(root: Path) -> list[str]:

@@ -85,6 +85,10 @@ const state = {
   // is confirmed by comparing the stored note when the tab becomes visible again.
   pendingWrite: null,
   expanded: new Set(),
+  // Only open folders have rows in the DOM, so these two maps are how the rest of the code
+  // reaches a node: treeIndex is the data, nodeElements the rendered wrapper (if any).
+  treeIndex: new Map(),
+  nodeElements: new Map(),
 };
 
 let currentStatus = "saved";
@@ -477,9 +481,11 @@ function renderNode(node, depth) {
 
     const children = document.createElement("div");
     children.className = "tree-children";
-    (node.children || []).forEach((child) => children.append(renderNode(child, depth + 1)));
 
     wrapper.append(row, children);
+    state.nodeElements.set(node.path, wrapper);
+    // A closed folder costs three elements; its children are built the first time it opens.
+    if (state.expanded.has(node.path)) fillChildren(wrapper, node);
     return wrapper;
   }
 
@@ -509,6 +515,15 @@ function renderNode(node, depth) {
 
 function renderTree() {
   els.tree.textContent = "";
+  state.nodeElements.clear();
+  state.treeIndex.clear();
+  const index = (nodes) => {
+    nodes.forEach((node) => {
+      state.treeIndex.set(node.path, node);
+      index(node.children || []);
+    });
+  };
+  index(state.tree);
   if (state.tree.length === 0) {
     const empty = document.createElement("p");
     empty.className = "tree__empty";
@@ -519,6 +534,15 @@ function renderTree() {
   state.tree.forEach((node) => els.tree.append(renderNode(node, 0)));
 }
 
+/** Rows for a folder's children, built on first open instead of on every page load. */
+function fillChildren(wrapper, node) {
+  if (wrapper.dataset.loaded === "1") return;
+  wrapper.dataset.loaded = "1";
+  const box = wrapper.lastElementChild;
+  const depth = node.path.split("/").length;
+  (node.children || []).forEach((child) => box.append(renderNode(child, depth)));
+}
+
 function highlightCurrent() {
   els.tree.querySelectorAll(".tree-row").forEach((row) => {
     const active = row.dataset.type === "file" && row.dataset.path === state.currentPath;
@@ -527,21 +551,38 @@ function highlightCurrent() {
 }
 
 /**
- * Reflect state.expanded on the rows that are already in the DOM. Rebuilding the whole tree
- * for a folder toggle or for opening a note created a few thousand elements per click; the
- * nodes never change, only their open state does, which CSS reads from one class.
+ * Reflect state.expanded on the tree. Folders that should be open have their rows built first
+ * (top-down, because a child's wrapper only exists once its parent is rendered), then the open
+ * class is set. Nothing is thrown away: a click that only changes open state stays cheap.
  */
 function applyExpanded() {
-  els.tree.querySelectorAll(".tree-node").forEach((node) => {
-    const open = state.expanded.has(node.dataset.path);
-    node.classList.toggle("is-open", open);
-    const row = node.firstElementChild;
-    if (row) row.setAttribute("aria-expanded", String(open));
-  });
+  const visit = (nodes) => {
+    nodes.forEach((node) => {
+      if (node.type !== "folder") return;
+      const wrapper = state.nodeElements.get(node.path);
+      if (!wrapper) return;
+      const open = state.expanded.has(node.path);
+      wrapper.classList.toggle("is-open", open);
+      const row = wrapper.firstElementChild;
+      if (row) row.setAttribute("aria-expanded", String(open));
+      if (!open) return;
+      fillChildren(wrapper, node);
+      visit(node.children || []);
+    });
+  };
+  visit(state.tree);
 }
 
+let treeEtag = null;
+
 async function refreshTree() {
-  const data = await apiJson("/api/tree");
+  // The server answers 304 while the tree's shape is unchanged, in which case the DOM is
+  // already right and there is nothing to parse or rebuild.
+  const headers = treeEtag ? { "If-None-Match": treeEtag } : {};
+  const response = await apiFetch("/api/tree", { headers, allow304: true });
+  if (response.status === 304) return;
+  treeEtag = response.headers.get("ETag");
+  const data = await response.json();
   state.tree = Array.isArray(data.tree) ? data.tree : [];
   renderTree();
   highlightCurrent();
@@ -898,16 +939,19 @@ function toggleFolder(path) {
   if (expanded) state.expanded.add(path);
   else state.expanded.delete(path);
   persistExpanded();
-  // Only this node's open state changes, so touch only this node.
-  const node = Array.from(els.tree.querySelectorAll(".tree-node")).find(
-    (element) => element.dataset.path === path,
-  );
-  if (!node) {
+  // Only this node's open state changes: the first open builds its rows, later opens just flip
+  // the class that CSS reads. Nothing else in the tree is touched.
+  const wrapper = state.nodeElements.get(path);
+  if (!wrapper) {
     renderTree();
     return;
   }
-  node.classList.toggle("is-open", expanded);
-  node.firstElementChild?.setAttribute("aria-expanded", String(expanded));
+  if (expanded) {
+    const node = state.treeIndex.get(path);
+    if (node) fillChildren(wrapper, node);
+  }
+  wrapper.classList.toggle("is-open", expanded);
+  wrapper.firstElementChild?.setAttribute("aria-expanded", String(expanded));
 }
 
 /* ---------- Ctrl+K search ---------- */
