@@ -12,10 +12,11 @@ fetched from the network at runtime — no CDN, no web fonts, no remote icons.
 - **Multi-user.** Every account owns `data/notes/<name>/` and `data/uploads/<name>/`; the index
   is isolated by owner. Administrators create, disable and delete accounts, and reset passwords;
   “Sign out everywhere” revokes every session of an account at once.
-- **Editor.** Tiptap with Markdown round-tripping: headings, lists, task lists, code blocks,
-  quotes, dividers, bold/italic/strikethrough/inline code, images. `/` opens the command menu,
-  `# ` / `- ` / `1. ` / `> ` / `---` and a fence (` ``` ` + space) convert as you type; pasted
-  screenshots are uploaded automatically, and edits autosave 600 ms after the last keystroke.
+- **Editor.** Tiptap with Markdown round-tripping: headings, lists, task lists, code blocks
+  (highlighted), GFM tables with column alignment, quotes, dividers,
+  bold/italic/strikethrough/inline code, images. `/` opens the command menu, `# ` / `- ` / `1. `
+  / `> ` / `---` and a fence (` ``` ` + space) convert as you type; pasted screenshots are
+  uploaded automatically, and edits autosave 600 ms after the last keystroke.
   Every save quotes the version it started from: if another device or an SSH edit wrote the file
   first, edits in different places are merged; edits that touch the same lines keep one text and
   store the other as a `(conflict …)` note. This is a safety net for races, not collaboration —
