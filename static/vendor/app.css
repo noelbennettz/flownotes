@@ -813,6 +813,93 @@ kbd {
 
 .tiptap pre code { padding: 0; background: transparent; font-size: inherit; }
 
+@media screen {
+  /* A long block that is scrolled out of view does not need to be laid out again on every
+     keystroke; the placeholder height keeps the scrollbar from jumping. */
+  .tiptap pre { content-visibility: auto; contain-intrinsic-size: auto 240px; }
+}
+
+/* Code highlighting: a small palette that stays legible on both themes. The classes are what
+   highlight.js emits; the Markdown never contains them. */
+:root {
+  --code-keyword: #0b57d0;
+  --code-string: #1a7f37;
+  --code-comment: #6e7781;
+  --code-number: #a1440b;
+  --code-function: #8250df;
+  --code-type: #0550ae;
+  --code-meta: #116329;
+}
+
+[data-theme="dark"] {
+  --code-keyword: #a8c7fa;
+  --code-string: #7ee787;
+  --code-comment: #8b949e;
+  --code-number: #ffa657;
+  --code-function: #d2a8ff;
+  --code-type: #79c0ff;
+  --code-meta: #7ee787;
+}
+
+.tiptap .hljs-keyword,
+.tiptap .hljs-selector-tag,
+.tiptap .hljs-literal,
+.tiptap .hljs-built_in { color: var(--code-keyword); }
+.tiptap .hljs-string,
+.tiptap .hljs-attr,
+.tiptap .hljs-template-tag,
+.tiptap .hljs-regexp { color: var(--code-string); }
+.tiptap .hljs-comment,
+.tiptap .hljs-quote { color: var(--code-comment); font-style: italic; }
+.tiptap .hljs-number,
+.tiptap .hljs-symbol,
+.tiptap .hljs-bullet { color: var(--code-number); }
+.tiptap .hljs-title,
+.tiptap .hljs-name,
+.tiptap .hljs-section { color: var(--code-function); }
+.tiptap .hljs-type,
+.tiptap .hljs-class .hljs-title,
+.tiptap .hljs-variable,
+.tiptap .hljs-params { color: var(--code-type); }
+.tiptap .hljs-meta,
+.tiptap .hljs-tag,
+.tiptap .hljs-doctag { color: var(--code-meta); }
+.tiptap .hljs-emphasis { font-style: italic; }
+.tiptap .hljs-strong { font-weight: 600; }
+
+/* Tables: GFM pipe tables rendered by the editor. The wrapper scrolls on narrow screens
+   instead of squeezing the columns to nothing. */
+.tiptap .tableWrapper { overflow-x: auto; margin: 1em 0; }
+.tiptap table {
+  border-collapse: collapse;
+  table-layout: auto;
+  width: auto;
+  max-width: 100%;
+  font-size: 0.94em;
+}
+.tiptap th,
+.tiptap td {
+  padding: 6px 12px;
+  border: 1px solid var(--md-outline-variant);
+  vertical-align: top;
+}
+.tiptap th {
+  background: var(--md-surface-container);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tiptap td { min-width: 3em; }
+.tiptap th > p,
+.tiptap td > p { margin: 0; }
+.tiptap .selectedCell::after {
+  position: absolute;
+  inset: 0;
+  background: var(--md-primary);
+  content: "";
+  opacity: 0.08;
+  pointer-events: none;
+}
+
 .tiptap blockquote {
   margin: 1em 0;
   padding: 0.1em 0 0.1em 1em;

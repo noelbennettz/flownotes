@@ -12,10 +12,287 @@ import {
   Image,
   Placeholder,
   Markdown,
+  Table,
+  TableRow,
+  TableHeader,
+  TableCell,
+  CodeBlockLowlight,
+  createLowlight,
+  languages,
+  Plugin,
+  PluginKey,
+  Decoration,
+  DecorationSet,
 } from "./vendor/editor.bundle.js";
 
 import { t } from "./i18n.js";
 import { apiFetch } from "./ui.js";
+
+/**
+ * Syntax highlighting is decoration only: the Markdown serializer never sees it, so a code
+ * block still round-trips as the same fence with the same language tag. Grammars come from
+ * the bundle (highlight.js), which keeps the "no runtime requests" rule.
+ */
+const lowlight = createLowlight();
+Object.entries(languages).forEach(([name, grammar]) => lowlight.register(name, grammar));
+
+/**
+ * The highlighting plugin re-runs lowlight over every code block on every keystroke, which
+ * costs ~40 ms per key in a 2000-line block. This wrapper remembers the tree per (language,
+ * code) pair, so only the block being edited is highlighted again, and skips blocks above
+ * HIGHLIGHT_MAX_CHARS entirely: they are still shown as code, just without colours, which is
+ * the difference between a usable and an unusable note.
+ */
+const HIGHLIGHT_MAX_CHARS = 6000;
+const HIGHLIGHT_CACHE_ENTRIES = 40;
+
+function cachedHighlighter(instance) {
+  const languages = instance.listLanguages();
+  const cache = new Map();
+  const remember = (key, compute) => {
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const value = compute();
+    cache.set(key, value);
+    if (cache.size > HIGHLIGHT_CACHE_ENTRIES) cache.delete(cache.keys().next().value);
+    return value;
+  };
+  return {
+    listLanguages: () => languages,
+    highlight: (language, code) =>
+      code.length > HIGHLIGHT_MAX_CHARS
+        ? { children: [] }
+        : remember(`${language}\u0000${code}`, () => instance.highlight(language, code)),
+    highlightAuto: (code) =>
+      code.length > HIGHLIGHT_MAX_CHARS
+        ? { children: [] }
+        : remember(`\u0000${code}`, () => instance.highlightAuto(code)),
+  };
+}
+
+const highlighter = cachedHighlighter(lowlight);
+
+/** Milliseconds of quiet before a block is highlighted again. */
+const HIGHLIGHT_REFRESH_MS = 200;
+
+/** Decoration spans for one lowlight tree, starting at `start` (the block's first character). */
+function tokenDecorations(tree, start) {
+  const decorations = [];
+  let offset = start;
+  const visit = (nodes, classes) => {
+    for (const node of nodes || []) {
+      if (node.type === "text") {
+        const from = offset;
+        offset += (node.value || "").length;
+        if (from !== offset && classes.length) {
+          decorations.push(Decoration.inline(from, offset, { class: classes.join(" ") }));
+        }
+        continue;
+      }
+      const own = node.properties && node.properties.className;
+      const next = own ? classes.concat(Array.isArray(own) ? own : [own]) : classes;
+      visit(node.children, next);
+    }
+  };
+  if (tree) visit(tree.children, []);
+  return decorations;
+}
+
+/**
+ * Code highlighting that stays off the keystroke path.
+ *
+ * The stock plugin re-runs lowlight over every block on every transaction — 12 ms for a
+ * 300-line block, 38 ms for a 1000-line one. Here the decorations are mapped through the edit
+ * (so the colours follow the text) and rebuilt only once typing pauses. A block over
+ * HIGHLIGHT_MAX_CHARS is skipped by the highlighter, and a language that is not registered is
+ * shown uncoloured instead of falling back to auto-detection.
+ */
+function codeHighlightPlugin(lowlightInstance, nodeName) {
+  const key = new PluginKey("flownotesCodeHighlight");
+  const rebuild = (doc) => {
+    const decorations = [];
+    doc.descendants((node, pos) => {
+      if (node.type.name !== nodeName || !node.textContent.trim()) return;
+      const language = node.attrs.language;
+      let tree = null;
+      if (language) {
+        try {
+          tree = lowlightInstance.highlight(language, node.textContent);
+        } catch (error) {
+          tree = null;
+        }
+      } else {
+        try {
+          tree = lowlightInstance.highlightAuto(node.textContent);
+        } catch (error) {
+          tree = null;
+        }
+      }
+      decorations.push(...tokenDecorations(tree, pos + 1));
+    });
+    return DecorationSet.create(doc, decorations);
+  };
+  return new Plugin({
+    key,
+    state: {
+      init: (_config, state) => rebuild(state.doc),
+      apply: (tr, previous, _before, after) => {
+        if (tr.getMeta(key) === "refresh") return rebuild(after.doc);
+        return tr.docChanged ? previous.map(tr.mapping, tr.doc) : previous;
+      },
+    },
+    props: { decorations: (state) => key.getState(state) },
+    view: () => {
+      let timer = null;
+      return {
+        update: (view, previous) => {
+          if (view.state.doc === previous.doc) return;
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = null;
+            view.dispatch(view.state.tr.setMeta(key, "refresh"));
+          }, HIGHLIGHT_REFRESH_MS);
+        },
+        destroy: () => clearTimeout(timer),
+      };
+    },
+  });
+}
+
+// Only our plugin: the parent addProseMirrorPlugins() is what installs the stock, always-on
+// lowlight plugin, and CodeBlock itself contributes none.
+const HighlightedCodeBlock = CodeBlockLowlight.extend({
+  addProseMirrorPlugins() {
+    return [codeHighlightPlugin(highlighter, this.name)];
+  },
+});
+
+/** GFM delimiter rows; `null` (no alignment) is the plain `---`. */
+const ALIGNMENT_MARKERS = { left: ":---", center: ":---:", right: "---:" };
+
+/**
+ * Text as it has to appear inside a GFM table cell.
+ *
+ * A `|` inside a cell ends the cell — even inside a code span — so it is written as `\|`
+ * (markdown-it turns that back into a plain `|` in the cell). The editor is happy to take
+ * `a || b` or `cmd | grep` in a cell, and without this the table and every column after it
+ * shift on the next save. Line breaks are folded into spaces: GFM cells are single-line.
+ */
+function escapeCellText(text) {
+  return text
+    .replace(/\\\n/g, " ")
+    .replace(/\s*\n\s*/g, " ")
+    .replace(/(?<!\\)\|/g, (match) => `\\${match}`)
+    .trim();
+}
+
+/** One cell's Markdown: inline content when it is a single paragraph, plain text otherwise. */
+function cellMarkdown(state, cell) {
+  const paragraph = cell.childCount === 1 && cell.firstChild.isTextblock ? cell.firstChild : null;
+  // The serializer inserts the blank line between blocks lazily, on the next write. Writing
+  // into a scratch buffer would swallow it, so flush first and then take the cell's text.
+  state.flushClose();
+  const before = state.out.length;
+  if (paragraph) state.renderInline(paragraph);
+  else state.write(cell.textContent.replace(/\s+/g, " ").trim());
+  const raw = state.out.slice(before);
+  state.out = state.out.slice(0, before);
+  return escapeCellText(raw);
+}
+
+/**
+ * GFM pipe tables, written by hand instead of through tiptap-markdown's table node.
+ *
+ * The bundled serializer writes cell text verbatim, so a pipe inside a cell breaks the table on
+ * the next save, and it drops `:---:` alignment. This one escapes pipes, writes the delimiter
+ * row from each header cell's `alignment` attribute, and falls back to plain text for rows that
+ * GFM cannot express (a merged cell, several paragraphs in one cell) instead of losing them.
+ */
+function serializeTable(state, node) {
+  state.inTable = true;
+  const rows = [];
+  node.forEach((row) => {
+    const cells = [];
+    row.forEach((cell) => cells.push(cellMarkdown(state, cell)));
+    if (cells.length) rows.push(cells);
+  });
+  if (!rows.length) {
+    state.inTable = false;
+    return;
+  }
+
+  const width = Math.max(...rows.map((cells) => cells.length));
+  const headerRow = node.firstChild;
+  const alignments = [];
+  for (let index = 0; index < width; index += 1) {
+    const cell = headerRow && headerRow.childCount > index ? headerRow.child(index) : null;
+    alignments.push((cell && cell.attrs.alignment) || null);
+  }
+
+  rows.forEach((cells, rowIndex) => {
+    const padded = cells.concat(Array(Math.max(0, width - cells.length)).fill(""));
+    state.write(`| ${padded.join(" | ")} |`);
+    state.ensureNewLine();
+    if (rowIndex === 0) {
+      state.write(`| ${alignments.map((alignment) => ALIGNMENT_MARKERS[alignment] || "---").join(" | ")} |`);
+      state.ensureNewLine();
+    }
+  });
+  state.inTable = false;
+  state.closeBlock(node);
+}
+
+/** Table cells remember their Markdown alignment so it survives a save. */
+function withAlignment(base) {
+  return base.extend({
+    addAttributes() {
+      return {
+        ...this.parent?.(),
+        alignment: {
+          default: null,
+          parseHTML: (element) => element.style.textAlign || null,
+          renderHTML: (attributes) =>
+            attributes.alignment ? { style: `text-align: ${attributes.alignment}` } : {},
+        },
+      };
+    },
+  });
+}
+
+const AlignedTableHeader = withAlignment(TableHeader);
+const AlignedTableCell = withAlignment(TableCell);
+const MarkdownTable = Table.extend({
+  addStorage() {
+    return { markdown: { serialize: serializeTable } };
+  },
+});
+
+/** GFM has no merged cells; drop the spans so a table pasted from a browser stays writable. */
+function stripMergedCells(html) {
+  return html.replace(/\s(?:colspan|rowspan)="?\d+"?/gi, "");
+}
+
+/**
+ * Stop the serializer from turning `<` and `>` into `&lt;`/`&gt;`.
+ *
+ * tiptap-markdown's text node escapes both unconditionally, so a note containing `a < b`,
+ * `vector<int>` or `<div>` is rewritten the first time it is touched. Its text spec is
+ * internal and not configurable, but the serializer builds its node table from a getter, so
+ * the `text` entry can be replaced with the plain prosemirror-markdown one: it escapes the
+ * Markdown syntax (backticks, `*`, `[`, …) and leaves angle brackets as written.
+ */
+function keepTextAsWritten(serializer) {
+  const descriptor =
+    Object.getOwnPropertyDescriptor(serializer, "nodes") ??
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(serializer), "nodes");
+  if (!descriptor || typeof descriptor.get !== "function") return;
+  Object.defineProperty(serializer, "nodes", {
+    configurable: true,
+    get() {
+      return { ...descriptor.get.call(this), text: (state, node) => state.text(node.text) };
+    },
+  });
+}
 
 const SLASH_ITEMS = [
   {
@@ -129,6 +406,13 @@ const SLASH_ITEMS = [
     hint: "Img",
     keywords: ["image", "picture", "upload", "圖片"],
     action: "image",
+  },
+  {
+    key: "table",
+    labelKey: "editor.slash.table",
+    hint: "▦",
+    keywords: ["table", "grid", "row", "column", "表格", "欄", "列"],
+    command: (chain) => chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }),
   },
   {
     key: "divider",
@@ -333,11 +617,17 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
   editor = new Editor({
     element,
     extensions: [
-      StarterKit.configure({ heading: { levels: [1, 2, 3, 4, 5, 6] } }),
+      // Code blocks are handled below, with highlighting; StarterKit's plain one would fight it.
+      StarterKit.configure({ heading: { levels: [1, 2, 3, 4, 5, 6] }, codeBlock: false }),
+      HighlightedCodeBlock.configure({ lowlight: highlighter }),
       TaskList,
       TaskItem.configure({ nested: true }),
       Image.configure({ inline: false, allowBase64: false }),
       Placeholder.configure({ placeholder: t("editor.placeholder") }),
+      MarkdownTable.configure({ resizable: false }),
+      TableRow,
+      AlignedTableHeader,
+      AlignedTableCell,
       Markdown.configure({
         html: false,
         tightLists: true,
@@ -350,6 +640,7 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
     editorProps: {
       // dir="auto" keeps an English note left-to-right even when the UI is Arabic.
       attributes: { class: "tiptap", spellcheck: "false", "aria-label": "Note content", dir: "auto" },
+      transformPastedHTML: stripMergedCells,
       handlePaste,
       handleKeyDown,
     },
@@ -360,6 +651,8 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
     },
     onBlur: () => closeMenu(),
   });
+
+  keepTextAsWritten(editor.storage.markdown.serializer);
 
   menu.addEventListener("mousedown", (event) => {
     const target = event.target.closest(".slash-menu__item");

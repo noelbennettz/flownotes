@@ -141,11 +141,21 @@ the `.md` files are always complete because writes go through a temporary file a
 ## Editor and Markdown
 
 - Tiptap 2 with `tiptap-markdown`; content is stored as Markdown, not HTML. Headings 1–6,
-  bullet/ordered/task lists, code blocks, blockquotes, horizontal rules, bold, italic,
+  bullet/ordered/task lists, code blocks, tables, blockquotes, horizontal rules, bold, italic,
   strikethrough, inline code and images round-trip. A single newline stays a newline instead of
   being folded into a paragraph the first time the note is edited (`breaks: true`, and the
   serialiser's line-continuation backslash is removed again outside fenced code), so saving
   does not silently reflow a hand-written file.
+- Tables are GFM pipe tables, written by the app rather than the library so that they survive a
+  save: a `|` inside a cell is stored as `\|`, `:---`/`:---:`/`---:` column alignment is kept, and
+  rows pasted from a browser are flattened into a plain grid (GFM has no merged cells) instead
+  of losing their text. A table with no header row gets one when it is saved, because GFM
+  requires a delimiter row.
+- Code blocks are highlighted with highlight.js grammars bundled at build time (bash, C, C++,
+  C#, CSS, diff, Go, Java, JavaScript, JSON, Kotlin, Markdown, PHP, Python, Ruby, Rust, SQL,
+  TypeScript, XML, YAML); an unknown language is left plain. Blocks over 6000 characters are not
+  highlighted, so pasting a whole file does not make every keystroke wait for the highlighter,
+  and highlighting runs once typing pauses rather than on every key.
 - Input rules convert `# `, `- `, `1. `, `> `, `---` and a fence (` ``` ` + space) as you type.
   `/` opens the command menu (arrows, Enter, Esc also work); `/image` opens a file picker and
   uploads the picture.
