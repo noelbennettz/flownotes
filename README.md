@@ -24,6 +24,8 @@ fetched from the network at runtime — no CDN, no web fonts, no remote icons.
 - **Search.** SQLite FTS5 with highlighted excerpts, plus a substring fallback for CJK queries.
 - **Interface.** Material 3 in seven languages (English, Traditional and Simplified Chinese,
   Arabic with full RTL, French, Russian, Spanish), light/dark/system themes and six accent tones.
+  The open note is in the address bar (`/?note=folder/note.md`), so a reload or a bookmark comes
+  back to the same note.
 - **No default account.** The first visit is a setup wizard; an optional token keeps strangers
   from claiming the instance.
 - **First note.** A new account starts with a welcome note in the language of the first sign-in

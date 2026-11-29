@@ -157,6 +157,12 @@ the `.md` files are always complete because writes go through a temporary file a
 
 ## Interface
 
+The note on screen is part of the URL: opening a note puts it in the address bar as
+`/?note=folder/note.md`, so reloading, bookmarking or pasting the link elsewhere opens that same
+note. `localStorage` (`flownotes:last-note:<account>`) only backs up a bare `/`, and the folder
+state is per browser as well (`flownotes:expanded:<account>`). A note that has been renamed or
+deleted since the link was made falls back to the first note in the tree.
+
 Seven locales: English, Traditional Chinese, Simplified Chinese, Arabic, French, Russian and
 Spanish. The choice is stored in `localStorage` (`flownotes:lang`) and applies to the login and
 setup pages too. Themes (`flownotes:theme`: light, dark, system) and accent tones

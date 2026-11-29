@@ -131,9 +131,31 @@ function restoreDrawer() {
 }
 
 const SETTINGS_PATH = "/settings";
+// The open note lives in the address bar, so a reload, a bookmark or a link pasted into
+// another browser all land on the same note. localStorage is only the fallback for "/":
+// private windows, blocked storage and cleared site data would otherwise send the user back
+// to whichever note happens to come first in the tree.
+const NOTE_PARAM = "note";
 
 function currentView() {
   return window.location.pathname === SETTINGS_PATH ? "settings" : "notes";
+}
+
+function noteFromUrl() {
+  const value = new URLSearchParams(window.location.search).get(NOTE_PARAM);
+  return value || null;
+}
+
+function noteUrl(path) {
+  return path ? `/?${NOTE_PARAM}=${encodeURIComponent(path)}` : "/";
+}
+
+/** Keep the address bar on the note that is open, without adding history entries. */
+function syncUrlToNote(path) {
+  const here = window.location.pathname + window.location.search;
+  if (here !== SETTINGS_PATH && here !== noteUrl(path)) {
+    history.replaceState({ view: "notes" }, "", noteUrl(path));
+  }
 }
 
 function applyDocumentTitle() {
@@ -255,6 +277,7 @@ function applySaveResult(path, sent, data) {
     // A keepalive write for the original path must not be confirmed against this copy later.
     state.pendingWrite = null;
     localStorage.setItem(scopedKey("last-note"), state.currentPath);
+    syncUrlToNote(state.currentPath);
     expandAncestors(state.currentPath);
     renderBreadcrumb(state.currentPath);
     void refreshTree().catch(() => {});
@@ -570,6 +593,7 @@ function resetEditorView() {
   renderBreadcrumb(null);
   setStatus("saved");
   highlightCurrent();
+  syncUrlToNote(null);
 }
 
 async function openNote(path) {
@@ -601,6 +625,7 @@ async function openNote(path) {
     highlightCurrent();
     setStatus("saved");
     localStorage.setItem(scopedKey("last-note"), path);
+    syncUrlToNote(path);
     if (isMobile()) setDrawer(true);
     view.focus();
   } catch (error) {
@@ -608,6 +633,9 @@ async function openNote(path) {
     if (localStorage.getItem(scopedKey("last-note")) === path) {
       localStorage.removeItem(scopedKey("last-note"));
     }
+    // Same for an address bar pointing at a note that no longer exists: drop it, or every
+    // reload would try the same missing file.
+    if (noteFromUrl() === path) syncUrlToNote(null);
     showSnackbar(error.message || t("toast.readFailed"));
   }
 }
@@ -671,6 +699,7 @@ function rekeyState(oldPath, newPath, isFolder) {
   }
   renderBreadcrumb(state.currentPath);
   if (state.currentPath) localStorage.setItem(scopedKey("last-note"), state.currentPath);
+  syncUrlToNote(state.currentPath);
 }
 
 /** Flatten folders into choices for the rename dialog (skips `exclude` and its children). */
@@ -1250,7 +1279,7 @@ function closeSettings() {
     return;
   }
   // Opened from a bookmark, a reload or a new tab: there is no in-app entry to go back to.
-  history.replaceState(null, "", "/");
+  history.replaceState({ view: "notes" }, "", noteUrl(state.currentPath));
   void showView();
 }
 
@@ -1302,12 +1331,16 @@ async function startNotes() {
     return;
   }
 
-  const last = localStorage.getItem(scopedKey("last-note"));
+  // The address bar wins over localStorage: it is what the user can see, bookmark and paste
+  // elsewhere, and it survives private windows and cleared site data.
+  const last = noteFromUrl() ?? localStorage.getItem(scopedKey("last-note"));
   if (last) await openNote(last);
   if (!state.currentPath) {
     const first = findFirstNote(state.tree);
     if (first) await openNote(first);
   }
+  // A restored note deep in the tree may be below the fold of the drawer.
+  els.tree.querySelector(".tree-row.is-active")?.scrollIntoView({ block: "nearest" });
 }
 
 async function init() {
