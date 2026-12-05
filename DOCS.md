@@ -102,13 +102,15 @@ A new account gets one seed note on its first sign-in, written in the language t
 was showing: `Welcome.md`, `歡迎使用.md`, `欢迎使用.md`, `مرحبا.md`, `Bienvenue.md`,
 `Добро-пожаловать.md` or `Bienvenido.md`. If the request carries no language the browser's
 `Accept-Language` decides, and anything unrecognised falls back to English. The note is an
-ordinary file afterwards — rename it or delete it.
+ordinary file afterwards — rename it or delete it, and it is not recreated once every note is
+gone: a hidden `.welcome-seeded` marker in the account's folder records that it was offered.
 
 ## Data layout
 
 ```
 data/
 ├── notes/<account>/…          # plain Markdown; folders are the tree
+├── notes/<account>/.welcome-seeded  # marker: the seed note was already offered
 ├── uploads/<account>/…        # pasted or uploaded images
 ├── index.db                   # users, notes_fts, notes_state
 ├── .session-secret            # cookie signing key, mode 0600

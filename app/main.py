@@ -172,23 +172,76 @@ except OSError as exc:  # noqa: BLE001
 _serializer = URLSafeTimedSerializer(_load_secret_key(), salt="flownotes-session")
 
 
+# Hidden marker in every account's notes folder recording that the welcome note was already
+# offered. An empty folder alone cannot tell a new account from one whose owner deleted every
+# note, so without the marker the seed note came back on the next sign-in. The scanners skip
+# dot files, so the marker never shows up in the tree and is never indexed as a note.
+WELCOME_MARKER = ".welcome-seeded"
+
+
+def _welcome_marker(root: Path) -> Path:
+    return root / WELCOME_MARKER
+
+
+def _mark_welcome_seeded(root: Path) -> None:
+    """Record that this account has been seeded; idempotent and tolerant of a read-only data/."""
+    marker = _welcome_marker(root)
+    if marker.exists():
+        return
+    try:
+        marker.touch(mode=0o600, exist_ok=True)
+    except OSError:
+        # The seed note itself already succeeded or there were notes, so a missing marker only
+        # risks re-offering the welcome note later; it must not fail the sign-in.
+        pass
+
+
 def ensure_user_dir(username: str) -> None:
-    """Create a user's notes folder if it is missing, without seeding anything."""
+    """Create a user's notes folder if it is missing, without seeding anything.
+
+    No marker is written here: an account made from Settings → Users should still get its
+    welcome note on the first sign-in.
+    """
     file_ops.user_root(username).mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 def ensure_workspace(username: str, locale: str | None = None) -> None:
-    """Make sure a user's notes folder exists; seed it with a welcome note when empty.
+    """Make sure a user's notes folder exists; seed it with a welcome note on the first sign-in.
 
     The seed note follows the language the person signed in with, so a new account does not
-    start in a language they may not read.
+    start in a language they may not read. WELCOME_MARKER makes this a once-per-account event:
+    an account whose owner deleted every note stays empty instead of looking new again.
     """
     root = file_ops.user_root(username)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if _welcome_marker(root).exists():
+        return
+    # No marker yet: an account from before the marker, or a fresh one. Only a folder with no
+    # notes gets the seed; either way the marker is written so this is the last time we look.
     if not file_ops.list_note_paths(root):
         name, body = welcome.note_for(locale)
         path, _version = file_ops.write_note(root, name, body)
         database.upsert_note_index(username, path, None, body)
+    _mark_welcome_seeded(root)
+
+
+def adopt_existing_accounts(accounts: list[users.User]) -> None:
+    """Stamp the accounts that predate WELCOME_MARKER as already seeded, at startup.
+
+    The marker arrived after the first release, so the first start that knows about it finds no
+    account carrying one: every account present then is an existing account whose welcome note
+    (if any) has long since been dealt with. Stamping them is what keeps an account whose notes
+    were all deleted from getting the seed note back after the upgrade. Accounts created later
+    are left alone and get their marker on their first sign-in.
+    """
+    if not accounts:
+        return
+    roots = [file_ops.user_root(user.username) for user in accounts]
+    if any(_welcome_marker(root).exists() for root in roots):
+        return
+    for root in roots:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _mark_welcome_seeded(root)
 
 
 def _request_locale(explicit: str, request: Request) -> str:
@@ -276,7 +329,12 @@ async def lifespan(_app: FastAPI):
         target = _first_admin()
         if target:
             migrate_legacy_into(target)
-        for user in users.list_users():
+        accounts = users.list_users()
+        # Stamps the accounts that existed before this release as already seeded, so the
+        # upgrade does not re-offer the welcome note; accounts added later are stamped on
+        # their first sign-in instead.
+        adopt_existing_accounts(accounts)
+        for user in accounts:
             ensure_user_dir(user.username)
             database.sync_all_from_disk(user.username)
     syncer = asyncio.create_task(_sync_loop())

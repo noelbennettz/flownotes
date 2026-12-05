@@ -95,6 +95,7 @@ the compose file (uid 0 maps back to you). [DOCS.md](DOCS.md#troubleshooting) ha
 ```
 data/
 ├── notes/<account>/…          # Markdown; folders are the sidebar
+├── notes/<account>/.welcome-seeded  # marker: the seed note was already offered
 ├── uploads/<account>/…        # images from paste or upload
 ├── index.db                   # accounts + FTS5 index (rebuildable)
 ├── .session-secret            # cookie signing key (0600)
