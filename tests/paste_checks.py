@@ -10,7 +10,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ui_check import CDP, Http, PROFILE, HERE, HOST, REPO, wait_port  # noqa: E402
+from ui_check import CDP, Http, PROFILE, HERE, HOST, REPO, wait_port, require_chrome# noqa: E402
 
 DATA = HERE / "data-paste"
 PORT = 8122
@@ -34,6 +34,8 @@ def check(label, condition, detail=""):
 
 
 def main():
+    if not require_chrome():
+        return
     if DATA.exists():
         shutil.rmtree(DATA)
     notes = DATA / "notes" / "admin"

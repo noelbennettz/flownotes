@@ -52,6 +52,14 @@ def wait_port(port, timeout=30.0):
     return False
 
 
+def require_chrome() -> bool:
+    """Browser checks skip (not fail) on a machine without Chrome; CI images may differ."""
+    if shutil.which("google-chrome"):
+        return True
+    print("SKIP: google-chrome is not installed; this check needs a browser.")
+    return False
+
+
 class Http:
     def __init__(self, port):
         self.port = port
@@ -133,6 +141,8 @@ def seed(notes_root: Path):
 
 
 def main():
+    if not require_chrome():
+        return
     if DATA.exists():
         shutil.rmtree(DATA)
     notes_root = DATA / "notes" / "admin"

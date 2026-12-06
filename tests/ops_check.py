@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = Path("/home/bro/cline/repo/flownotes")
+REPO = Path(os.environ.get("FLOWNOTES_REPO") or Path(__file__).resolve().parent.parent)
 DATA = HERE / "data-ops"
 HOST = "127.0.0.1"
 PORT = 8135
