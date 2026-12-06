@@ -12,7 +12,7 @@ in their spare time, so a focused change with a clear commit message goes a long
 | `app/users.py` | Accounts, scrypt hashing, `token_version`, the delete-to-trash flow. |
 | `app/main.py` | FastAPI routes, auth dependency, setup wizard, uploads, export. |
 | `app/welcome.py` | The seed note a new account receives, in the language of its first sign-in. |
-| `app/cli.py` | Rescue tool: `list`, `passwd`, `create`. |
+| `app/cli.py` | Rescue tool: `list`, `passwd`, `create`, plus `prune-trash`, `gc-uploads` and `quota`. |
 | `app/templates/` | `index.html`, the single-page shell that also holds the settings view, plus the login/setup pages inlined in `main.py`. |
 | `static/` | `app.js` (router, tree, editor glue), `editor.js`, `settings.js` (loaded on demand), `ui.js`, `i18n.js`, `vendor/app.css`, the prebuilt `vendor/editor.bundle.js`. |
 | `vendor-build/` | esbuild script that produces `editor.bundle.js`. Build-time only. |
@@ -43,23 +43,36 @@ The first visit lands on `/setup`; there is no default account.
 
 ## Checks before sending a change
 
-There is no unit-test suite yet — the CI job builds the image and runs an end-to-end smoke
-test (setup, login, write a note, search, check the files on disk). Locally:
+CI (`Checks` job) runs the formatter and syntax gates, an offline-URL grep, an OpenAPI freshness
+check and the behaviour suite in `tests/`; the image job then boots the container for the
+end-to-end smoke test. The same commands locally:
 
 ```bash
 python3 -m py_compile app/*.py
+python3 -m black --check app/
 for f in static/app.js static/editor.js static/settings.js static/ui.js static/i18n.js; do
   node --input-type=module --check < "$f" || exit 1
 done
 actionlint .github/workflows/*.yml          # if installed
 pip install -r requirements-dev.txt
-python3 tests/verify.py                     # the behaviour checks (skip without Chrome)
+python3 scripts/dump-openapi.py --check
+python3 tests/verify.py                     # starts its own server; no browser needed
+python3 tests/link_check.py
+python3 tests/trash_check.py
+python3 tests/ops_check.py
+python3 tests/uploads.py
+python3 tests/paste_checks.py
+python3 tests/table_corpus.py
 grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/settings.js \
   static/ui.js static/i18n.js static/vendor/app.css Dockerfile docker-compose.yml requirements.txt |
   grep -v -e '127\.0\.0\.1' -e 'localhost'
 ```
 
-The last command must print nothing: the app has to stay fully offline. (The two filtered
+The browser-driven checks (`link_ui.py`, `trash_ui.py`, `search.py`, `draft_ui.py`,
+`quota_ui.py`, `ui_check.py`) need `google-chrome` on `PATH` and are meant for a local run;
+they skip with a message when it is absent. `tests/README.md` lists them all.
+
+The grep must print nothing: the app has to stay fully offline. (The two filtered
 addresses are the compose healthcheck probe, which never leaves the container.)
 `static/vendor/editor.bundle.js` is the only file allowed to contain third-party URL strings
 (ProseMirror error messages and markdown-it linkify templates).

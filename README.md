@@ -34,7 +34,8 @@ fetched from the network at runtime — no CDN, no web fonts, no remote icons.
   from claiming the instance.
 - **Recently deleted.** Deleting a note or folder moves it under `data/notes/<account>/.trash/`,
   so one click (or the snackbar's Undo) brings it back; the trash sits in the sidebar's footer.
-  Administrators set how long deleted notes are kept — 7 days by default, 1–365 days, or forever.
+  Administrators set how long deleted notes are kept — 7 days by default, 0–365 days (0 keeps
+  them forever).
 - **First note.** A new account starts with a welcome note in the language of the first sign-in
   (English, Chinese, Arabic, French, Russian or Spanish), so nothing opens in a language the
   person may not read.
@@ -52,7 +53,7 @@ fetched from the network at runtime — no CDN, no web fonts, no remote icons.
 ## Requirements
 
 - Docker with Compose (recommended), or Python 3.11+ for a manual install.
-- A directory for `data/`; the image is about 170 MB on disk (about 51 MB compressed).
+- A directory for `data/`; the image is about 140 MB on disk (about 52 MB compressed).
 
 ## Quick start
 
@@ -130,9 +131,11 @@ sessions are invalidated. `python -m app.cli create <name>` works only while no 
 
 `.github/workflows/docker.yml` builds `linux/amd64` and `linux/arm64` with Buildx on every push
 to `master`/`main` (and for `v*` tags), pushes to GHCR, then boots the image and runs an
-end-to-end smoke test (setup, login, write, search, files on disk). Pull requests build without
-pushing. Tags: branch name, `sha-<commit>`, `v1.2.3` and `1.2`, plus `latest` on the default
-branch. Set the repository variable `DOCKER_PLATFORMS=linux/amd64` to skip the arm64 build.
+end-to-end smoke test (setup, login, write, search, files on disk). A separate `Checks` job runs
+the behaviour suite in `tests/` and the formatter/lint gates. Pull requests build without
+pushing. Tags: branch name, `sha-<commit>`, `1.2.3` and `1.2` (from a `v1.2.3` tag), plus `latest`
+on the default branch. Set the repository variable `DOCKER_PLATFORMS=linux/amd64` to skip the
+arm64 build.
 
 The same workflow keeps the Actions tab small: `scripts/prune-runs.sh 3` deletes every older run
 of the workflow, at the start of the build and again in a `prune` job that runs even when an

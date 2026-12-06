@@ -26,7 +26,7 @@ image built from the current `master`.
 | `click` | 8.5.1 | BSD-3-Clause |
 | `fastapi` | 0.115.6 | MIT |
 | `h11` | 0.16.0 | MIT |
-| `idna` | 3.20 | BSD-3-Clause |
+| `idna` | 3.21 | BSD-3-Clause |
 | `itsdangerous` | 2.2.0 | BSD-3-Clause |
 | `pydantic` | 2.14.4 | MIT |
 | `pydantic-core` | 2.50.5 | MIT |

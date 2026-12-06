@@ -19,7 +19,7 @@ requests: no CDN, no web fonts, no remote icons.
 ## Requirements
 
 - Docker with Compose (recommended), or Python 3.11+ for a manual install.
-- About 170 MB of disk for the image (about 51 MB compressed), plus whatever the notes take.
+- About 140 MB of disk for the image (about 52 MB compressed), plus whatever the notes take.
 - A reverse proxy that terminates TLS if the service is not on a trusted LAN.
 
 The Python process idles at roughly 50–60 MB RSS and stays under about 100 MB through a burst of
@@ -29,9 +29,10 @@ at eight workers so scrypt's 16 MiB-per-hash cannot multiply without bound. The 
 `MALLOC_ARENA_MAX=2`, which keeps glibc from retaining one malloc arena per worker thread.
 
 Text responses (HTML, CSS, JavaScript, JSON) are gzip-compressed: the editor bundle drops from
-574 kB to about 190 kB, and the shell with its stylesheets and scripts from about 160 kB to 40 kB.
-Uploaded images and the ZIP export skip compression, since they are already compressed. Static
-files keep an ETag and answer `304 Not Modified`, so a reload costs headers rather than bodies.
+743 kB to about 248 kB, and the shell with its stylesheets and scripts from about 200 kB to
+about 49 kB. Uploaded images and the ZIP export skip compression, since they are already
+compressed. Static files keep an ETag and answer `304 Not Modified`, so a reload costs headers
+rather than bodies.
 
 ## Install
 
@@ -136,8 +137,8 @@ temporary file and `os.replace`.
   that has been taken again comes back as `name-2.md`), and `DELETE /api/trash` deletes one entry
   or empties the whole trash for good. The UI exposes the same three actions from the trash
   button in the sidebar footer, and a delete in the tree offers *Undo* in the snackbar.
-- Retention lives in `settings.json` (`trash_retention_days`): 7 by default, 0 means keep
-  forever, the administrator sets it on the Settings page (1–365). A background sweep runs at
+- Retention lives in `settings.json` (`trash_retention_days`): 7 by default, 0–365, where 0
+  keeps them forever; the administrator sets it on the Settings page. A background sweep runs at
   startup and then hourly and removes whole stamp folders whose deletion date is past the
   retention period. `python -m app.cli prune-trash [--days N] [--dry-run]` does the same on
   demand, for every account.
@@ -256,7 +257,7 @@ when it is stale); the interactive docs stay disabled at runtime.
 | POST | `/api/folder` | `{path}` | Creates nested folders |
 | POST | `/api/rename` | `{old_path, new_path}` | Rename and/or move; `409` on collision |
 | POST | `/api/upload` | multipart `file` | PNG/JPEG/GIF/WebP/AVIF, 20 MB; `{url, filename}` |
-| GET | `/api/search` | `?q=` | Up to 20 `{path, title, snippet}` |
+| GET | `/api/search` | `?q=&offset=` | Up to 20 `{path, title, snippet}` per page, plus `has_more`; `offset` pages through the rest |
 | POST | `/api/resync` | — | `{updated, removed}` |
 | GET | `/api/export` | — | ZIP of the account's notes (images are not included) |
 | GET | `/api/admin/users` | — | Administrators only; each row carries `quota_mb`, `usage_bytes` and `effective_quota_mb` |
