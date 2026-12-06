@@ -1,0 +1,8 @@
+# Development and CI only; the image installs requirements.txt alone.
+-r requirements.txt
+
+# The browser checks drive Chrome over the DevTools protocol.
+websocket-client==1.9.2
+
+# Pinned so a formatter release cannot turn `black --check` red on an unchanged tree.
+black==26.12.0

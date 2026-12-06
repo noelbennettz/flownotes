@@ -6,7 +6,7 @@ temporary profile. Nothing touches `data/`, and no test needs a running instance
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # requirements.txt plus websocket-client and black
 
 python tests/verify.py        # headers, compression, index sync, 304s, concurrent writes
 python tests/link_check.py    # Markdown round-trip: links, autolinks, footnotes, < >

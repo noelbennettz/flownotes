@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ui_check import CDP, HERE, HOST, REPO, Http, wait_port, require_chrome# noqa: E402
+from ui_check import CDP, HERE, HOST, REPO, Http, wait_port, require_chrome  # noqa: E402
 
 DATA = HERE / "data-quota"
 PROFILE = Path(tempfile.gettempdir()) / "flownotes-chrome-quota"

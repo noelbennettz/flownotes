@@ -52,7 +52,8 @@ for f in static/app.js static/editor.js static/settings.js static/ui.js static/i
   node --input-type=module --check < "$f" || exit 1
 done
 actionlint .github/workflows/*.yml          # if installed
-python3 tests/verify.py                     # the behaviour checks (needs Chrome for some)
+pip install -r requirements-dev.txt
+python3 tests/verify.py                     # the behaviour checks (skip without Chrome)
 grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/settings.js \
   static/ui.js static/i18n.js static/vendor/app.css Dockerfile docker-compose.yml requirements.txt |
   grep -v -e '127\.0\.0\.1' -e 'localhost'
