@@ -1251,6 +1251,9 @@ html[data-view="settings"] .layout { display: none; }
 
 .settings-card > .m3-body-medium { color: var(--md-on-surface-variant); }
 
+/* A field's label is drawn 8px above the border; without this it lands on the hint above. */
+.settings-card > .m3-field { margin-top: 18px; }
+
 .settings-row {
   display: flex;
   align-items: center;

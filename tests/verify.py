@@ -8,6 +8,7 @@ hidden entries, symlinks, unicode names and deep nesting.
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -186,6 +187,21 @@ def compare_walkers():
     check("iter_note_stats agrees with a direct stat()", stats == expected)
 
 
+def check_i18n_keys():
+    """Every message the UI asks for exists in every locale, so none falls back to its key."""
+    i18n = (REPO / "static" / "i18n.js").read_text(encoding="utf-8")
+    html = (REPO / "app" / "templates" / "index.html").read_text(encoding="utf-8")
+    used = set(re.findall(r'data-i18n(?:-placeholder|-aria-label|-title)?="([^"]+)"', html))
+    for path in sorted((REPO / "static").glob("*.js")):
+        used.update(re.findall(r'\bt\("([^"]+)"', path.read_text(encoding="utf-8")))
+
+    blocks = list(re.finditer(r'^  "?([\w-]+)"?: \{$', i18n, re.M))
+    for match in blocks:
+        end = i18n.index("\n  },", match.end())
+        defined = set(re.findall(r'^    "([^"]+)":', i18n[match.end():end], re.M))
+        missing = sorted(used - defined)
+        check(f"i18n {match.group(1)} defines every message the UI uses", not missing, missing[:8])
+
 
 def main():
     if DATA.exists():
@@ -197,6 +213,7 @@ def main():
         )
 
     compare_walkers()
+    check_i18n_keys()
 
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
     server = subprocess.Popen(

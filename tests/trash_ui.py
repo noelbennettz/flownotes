@@ -112,6 +112,9 @@ def main():
                 "document.getElementById('trash-list').innerText"), 5))
         check("Empty trash is disabled with nothing in it",
               cdp.eval("document.getElementById('trash-empty').disabled") is True)
+        check("the empty-trash button is translated, not a raw key",
+              "trash." not in cdp.eval("document.getElementById('trash-empty').innerText"),
+              cdp.eval("document.getElementById('trash-empty').innerText"))
         click("#trash-close")
         check("the dialog closes", wait_until(
             lambda: cdp.eval("document.getElementById('trash-dialog').hidden"), 5))
@@ -170,6 +173,17 @@ def main():
         check("the storage card is visible to the administrator", True)
         check("the card shows the current value",
               cdp.eval("document.getElementById('trash-retention').value") == "7")
+        check("the save button is translated, not a raw key",
+              cdp.eval("document.getElementById('btn-save-trash').innerText") == "Save",
+              cdp.eval("document.getElementById('btn-save-trash').innerText"))
+        # The notched label is drawn 8px above the field border and used to sit on the hint.
+        check("the retention label does not overlap the hint above it",
+              cdp.eval(
+                  "(() => {const card = document.getElementById('storage-card');"
+                  " const hint = card.querySelector('p.m3-body-medium').getBoundingClientRect();"
+                  " const label = card.querySelector('.m3-field__label').getBoundingClientRect();"
+                  " return label.top >= hint.bottom;})()"
+              ))
         cdp.eval("document.getElementById('trash-retention').value = '30'")
         # The card can be below the fold, so click the button itself rather than its coordinates.
         cdp.eval("document.getElementById('btn-save-trash').click()")
