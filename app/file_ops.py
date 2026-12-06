@@ -14,6 +14,8 @@ import re
 import shutil
 import tempfile
 import threading
+import time
+from contextlib import suppress
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -92,6 +94,12 @@ def _check_component(part: str) -> None:
         raise PathError("File names must not contain newlines or control characters")
     if len(part.encode("utf-8")) > MAX_NAME_BYTES:
         raise PathError("File or folder name too long (255 bytes max)")
+
+
+def _reject_hidden(candidate: str) -> None:
+    """Dot names are reserved: `.trash/`, `.welcome-seeded` and `.session-secret` live there."""
+    if any(part.startswith(".") for part in candidate.split("/")):
+        raise PathError("Names starting with a dot are reserved")
 
 
 def resolve_safe_path(
@@ -266,6 +274,7 @@ def normalize_note_path(rel_path: str) -> str:
     candidate = (rel_path or "").strip().replace("\\", "/").strip("/")
     if not candidate:
         raise PathError("Note path must not be empty")
+    _reject_hidden(candidate)
     if not candidate.endswith(NOTE_SUFFIX):
         candidate = f"{candidate}{NOTE_SUFFIX}"
     return candidate
@@ -275,6 +284,7 @@ def normalize_folder_path(rel_path: str) -> str:
     candidate = (rel_path or "").strip().replace("\\", "/").strip("/")
     if not candidate:
         raise PathError("Folder path must not be empty")
+    _reject_hidden(candidate)
     return candidate
 
 
@@ -623,11 +633,253 @@ def rename_path(root: Path, old_path: str, new_path: str) -> tuple[str, str]:
     return old_rel, _rel_of(target, root)
 
 
-def delete_path(root: Path, rel_path: str) -> str:
+TRASH_NAME = ".trash"
+TRASH_STAMP_FORMAT = "%Y%m%d-%H%M%S"
+_STAMP_RE = re.compile(r"^\d{8}-\d{6}(?:-\d+)?$")
+
+
+def trash_root(root: Path) -> Path:
+    return root / TRASH_NAME
+
+
+def _stamp_time(name: str) -> float | None:
+    """Deletion time from the folder name; the name is written once and never touched again."""
+    try:
+        return time.mktime(time.strptime(name[:15], TRASH_STAMP_FORMAT))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _numeric_suffix(parent: Path, name: str) -> Path:
+    """First unused `name`, `name-2`, `name-3` … in `parent`."""
+    candidate = parent / name
+    index = 2
+    while candidate.exists():
+        candidate = parent / f"{name}-{index}"
+        index += 1
+    return candidate
+
+
+def _prune_empty_dirs(folder: Path, stop: Path) -> None:
+    """Remove the now-empty directories between a removed file and the stamp root."""
+    while folder != stop and stop in folder.parents:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
+
+
+def move_to_trash(root: Path, rel_path: str) -> dict[str, str]:
+    """Move a note or a whole folder under `.trash/<stamp>/` and say where it went.
+
+    A rename on the same filesystem, so deleting a folder with a thousand notes is instant and
+    costs no extra space. `.trash` is a dot directory, which the tree, the index walk and the
+    ZIP export all skip by design.
+    """
     path = resolve_safe_path(rel_path, root=root, must_exist=True)
     relative = _rel_of(path, root)
-    if path.is_dir():
-        shutil.rmtree(path)
-    else:
-        path.unlink()
-    return relative
+    base = trash_root(root)
+    base.mkdir(mode=0o700, exist_ok=True)
+    stamp_dir = _numeric_suffix(base, time.strftime(TRASH_STAMP_FORMAT))
+    stamp_dir.mkdir(mode=0o700)
+    target = stamp_dir / relative
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.rename(path, target)
+    return {"stamp": stamp_dir.name, "path": relative}
+
+
+def list_trash(root: Path) -> list[dict]:
+    """Every note currently in the trash, newest deletion first."""
+    base = trash_root(root)
+    if not base.is_dir():
+        return []
+    entries: list[dict] = []
+    for stamp_dir in base.iterdir():
+        if not stamp_dir.is_dir() or not _STAMP_RE.match(stamp_dir.name):
+            continue
+        deleted_at = _stamp_time(stamp_dir.name)
+        if deleted_at is None:
+            try:
+                deleted_at = stamp_dir.stat().st_mtime
+            except OSError:
+                continue
+        for item in stamp_dir.rglob("*"):
+            if not item.is_file():
+                continue
+            try:
+                size = item.stat().st_size
+            except OSError:
+                continue
+            entries.append(
+                {
+                    "stamp": stamp_dir.name,
+                    "path": item.relative_to(stamp_dir).as_posix(),
+                    "deleted_at": int(deleted_at),
+                    "size": size,
+                }
+            )
+    entries.sort(key=lambda entry: (entry["deleted_at"], entry["path"]), reverse=True)
+    return entries
+
+
+def _stamp_dir(root: Path, stamp: str) -> Path:
+    if not _STAMP_RE.match(stamp or ""):
+        raise PathError("Invalid trash entry")
+    return trash_root(root) / stamp
+
+
+def restore_from_trash(root: Path, stamp: str, rel_path: str) -> str:
+    """Put one trashed note back; a name that has been taken again gets a `-2` suffix."""
+    stamp_dir = _stamp_dir(root, stamp)
+    source = resolve_safe_path(
+        f"{TRASH_NAME}/{stamp_dir.name}/{rel_path}", root=root, must_exist=True
+    )
+    if not source.is_file():
+        raise PathError("Not a note")
+    relative = source.relative_to(stamp_dir.resolve()).as_posix()
+    preferred = resolve_safe_path(relative, root=root)
+    target = preferred
+    index = 2
+    while target.exists():
+        target = preferred.with_name(f"{preferred.stem}-{index}{preferred.suffix}")
+        index += 1
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.rename(source, target)
+    _prune_empty_dirs(source.parent, stamp_dir)
+    with suppress(OSError):
+        stamp_dir.rmdir()
+    return _rel_of(target, root)
+
+
+def delete_trash_entry(root: Path, stamp: str, rel_path: str | None = None) -> None:
+    """Delete one entry for good, or the whole stamp folder when `rel_path` is empty."""
+    stamp_dir = _stamp_dir(root, stamp)
+    if not stamp_dir.is_dir():
+        raise FileNotFoundError(f"Not found: {stamp}")
+    if rel_path:
+        target = resolve_safe_path(
+            f"{TRASH_NAME}/{stamp_dir.name}/{rel_path}", root=root, must_exist=True
+        )
+        target.unlink()
+        _prune_empty_dirs(target.parent, stamp_dir)
+        with suppress(OSError):
+            stamp_dir.rmdir()
+        return
+    shutil.rmtree(stamp_dir)
+
+
+def empty_trash(root: Path) -> int:
+    """Delete every trash folder for this account; returns how many folders went."""
+    base = trash_root(root)
+    if not base.is_dir():
+        return 0
+    removed = 0
+    for stamp_dir in list(base.iterdir()):
+        if stamp_dir.is_dir() and _STAMP_RE.match(stamp_dir.name):
+            shutil.rmtree(stamp_dir, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def expired_trash_folders(root: Path, keep_days: int, now: float | None = None) -> list[Path]:
+    """Trash folders past the retention period; empty when retention is off."""
+    if keep_days <= 0:
+        return []
+    base = trash_root(root)
+    if not base.is_dir():
+        return []
+    cutoff = (now if now is not None else time.time()) - keep_days * 86400
+    expired: list[Path] = []
+    for stamp_dir in base.iterdir():
+        if not stamp_dir.is_dir() or not _STAMP_RE.match(stamp_dir.name):
+            continue
+        deleted_at = _stamp_time(stamp_dir.name)
+        if deleted_at is None:
+            try:
+                deleted_at = stamp_dir.stat().st_mtime
+            except OSError:
+                continue
+        if deleted_at < cutoff:
+            expired.append(stamp_dir)
+    return expired
+
+
+def purge_trash(root: Path, keep_days: int, now: float | None = None) -> int:
+    """Delete trash folders older than `keep_days`; 0 (or less) keeps them forever."""
+    expired = expired_trash_folders(root, keep_days, now)
+    for stamp_dir in expired:
+        shutil.rmtree(stamp_dir, ignore_errors=True)
+    return len(expired)
+
+
+def uploads_bytes(username: str) -> int:
+    """Total size of an account's uploads; only read when a quota is configured."""
+    folder = user_uploads(username)
+    if not folder.is_dir():
+        return 0
+    total = 0
+    try:
+        for entry in os.scandir(folder):
+            if entry.is_file(follow_symlinks=False):
+                total += entry.stat().st_size
+    except OSError:
+        return total
+    return total
+
+
+# `/uploads/<account>/<name>` and the legacy `/uploads/<name>` both end in the file name.
+_UPLOAD_REFERENCE = re.compile(r"/uploads/(?:[a-z0-9][a-z0-9._-]{1,31}/)?([A-Za-z0-9._-]+)")
+
+
+def referenced_uploads(username: str) -> set[str]:
+    """File names that some note still points at; a note deleted with the trash can drop one."""
+    root = user_root(username)
+    names: set[str] = set()
+    for relative, _mtime, _size in iter_note_stats(root):
+        try:
+            content = resolve_safe_path(relative, root=root, must_exist=True).read_text(
+                encoding="utf-8", errors="ignore"
+            )
+        except (OSError, PathError):
+            continue
+        names.update(_UPLOAD_REFERENCE.findall(content))
+    return names
+
+
+def gc_uploads(username: str, *, dry_run: bool = True) -> dict:
+    """Find uploads no note references any more; deleting them is what fills the disk back up.
+
+    Matching is by file name, which is unique (a timestamp plus random suffix), so an image
+    shared by two notes is kept as long as either still mentions it.
+    """
+    folder = user_uploads(username)
+    result = {"removed": [], "freed": 0, "referenced": 0}
+    if not folder.is_dir():
+        return result
+    referenced = referenced_uploads(username)
+    result["referenced"] = len(referenced)
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return result
+    for entry in entries:
+        if not entry.is_file(follow_symlinks=False) or entry.name.startswith("."):
+            continue
+        if entry.name in referenced:
+            continue
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            continue
+        result["removed"].append(entry.name)
+        result["freed"] += size
+        if not dry_run:
+            with suppress(OSError):
+                os.unlink(entry.path)
+    return result
+
+
+def delete_path(root: Path, rel_path: str) -> dict[str, str]:
+    """Delete through the trash, so an accidental click is recoverable."""
+    return move_to_trash(root, rel_path)

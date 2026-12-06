@@ -32,12 +32,15 @@ services:
       # this container, so login throttling reads X-Forwarded-For instead of the proxy's IP.
       # Leave empty when the port is published directly; see DOCS.md.
       FLOWNOTES_TRUSTED_PROXIES: "${FLOWNOTES_TRUSTED_PROXIES:-}"
+      # Optional per-account cap for pasted/uploaded images, in megabytes. 0 (or absent) is
+      # unlimited; reclaim what deleted notes left behind with `python -m app.cli gc-uploads`.
+      FLOWNOTES_UPLOAD_QUOTA_MB: "${FLOWNOTES_UPLOAD_QUOTA_MB:-0}"
     volumes:
       # Notes, uploads, the index, the trash and the session secret.
       - ./data:/app/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import socket;s=socket.create_connection(('127.0.0.1',8000),3);s.close()\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)\""]
       interval: 30s
       timeout: 5s
       retries: 3

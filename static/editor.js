@@ -6,6 +6,8 @@
  */
 import {
   Editor,
+  Mark,
+  mergeAttributes,
   StarterKit,
   TaskList,
   TaskItem,
@@ -289,10 +291,103 @@ function keepTextAsWritten(serializer) {
   Object.defineProperty(serializer, "nodes", {
     configurable: true,
     get() {
-      return { ...descriptor.get.call(this), text: (state, node) => state.text(node.text) };
+      return {
+        ...descriptor.get.call(this),
+        text: (state, node) => state.text(node.text, !state.inAutolink),
+      };
     },
   });
 }
+
+/**
+ * Schemes a note may carry.
+ *
+ * A note can be written by any editor and pasted from anywhere, so a `javascript:` or `data:`
+ * href must never reach the DOM or the file. Relative paths and fragments are ours to keep
+ * (`other.md`, `../work/a.md`, `#heading`), and everything else goes through URL().
+ */
+const SAFE_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
+
+function safeHref(raw) {
+  const href = String(raw || "").trim();
+  if (!href) return null;
+  if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(href)) {
+    try {
+      return SAFE_SCHEMES.has(new URL(href).protocol) ? href : null;
+    } catch {
+      return null;
+    }
+  }
+  return href;
+}
+
+/** prosemirror-markdown's rule for writing a link as `<url>` instead of `[url](url)`. */
+function isPlainURL(link, parent, index) {
+  if (link.attrs.title || !/^\w+:/.test(link.attrs.href || "")) return false;
+  const content = parent.child(index);
+  if (!content.isText || content.text !== link.attrs.href) return false;
+  if (content.marks[content.marks.length - 1] !== link) return false;
+  return index === parent.childCount - 1 || !link.isInSet(parent.child(index + 1).marks);
+}
+
+/**
+ * `[text](href)`, or `<href>` when the text is the URL itself.
+ *
+ * tiptap-markdown serialises a mark it has no spec for as raw HTML, so a link mark that looked
+ * right in the browser would be written back as `<a href="…">` and stop being Markdown. This is
+ * prosemirror-markdown's own link spec, kept here so a link round-trips as plain GFM.
+ */
+const serializeLink = {
+  open(state, mark, parent, index) {
+    state.inAutolink = isPlainURL(mark, parent, index);
+    return state.inAutolink ? "<" : "[";
+  },
+  close(state, mark) {
+    const autolink = state.inAutolink;
+    state.inAutolink = undefined;
+    if (autolink) return ">";
+    const href = (mark.attrs.href || "").replace(/[()"]/g, "\\$&");
+    const title = mark.attrs.title ? ` "${String(mark.attrs.title).replace(/"/g, '\\"')}"` : "";
+    return `](${href}${title})`;
+  },
+  mixable: true,
+};
+
+/**
+ * Links: the one piece of Markdown the editor was missing entirely.
+ *
+ * Without this mark tiptap-markdown parses `[a](url)` into plain text and the destination is
+ * gone at the first autosave. `inclusive: false` keeps typing after a link from extending it.
+ */
+const Link = Mark.create({
+  name: "link",
+  inclusive: false,
+  addAttributes() {
+    return {
+      href: {
+        default: null,
+        parseHTML: (element) => safeHref(element.getAttribute("href")),
+        renderHTML: (attributes) => (attributes.href ? { href: attributes.href } : {}),
+      },
+      title: {
+        default: null,
+        parseHTML: (element) => element.getAttribute("title"),
+        renderHTML: (attributes) => (attributes.title ? { title: attributes.title } : {}),
+      },
+    };
+  },
+  parseHTML() {
+    return [{ tag: "a[href]" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    const attrs = { rel: "noopener noreferrer" };
+    if (/^https?:/i.test(HTMLAttributes.href || "")) attrs.target = "_blank";
+    return ["a", mergeAttributes(HTMLAttributes, attrs), 0];
+  },
+  addStorage() {
+    return { markdown: { serialize: serializeLink } };
+  },
+});
 
 const SLASH_ITEMS = [
   {
@@ -401,6 +496,13 @@ const SLASH_ITEMS = [
     command: (chain) => chain.toggleCode(),
   },
   {
+    key: "link",
+    labelKey: "editor.slash.link",
+    hint: "↗",
+    keywords: ["link", "url", "href", "連結", "链接", "lien", "enlace", "ссылка", "رابط"],
+    action: "link",
+  },
+  {
     key: "image",
     labelKey: "editor.slash.image",
     hint: "Img",
@@ -453,7 +555,13 @@ function normaliseMarkdown(markdown) {
  * @param {(markdown: string) => void} [options.onChange] called on every content change (programmatic loads excluded)
  * @param {(state: "start" | "done" | "error") => void} [options.onUpload] paste-upload state
  */
-export function createEditor({ element, onChange = () => {}, onUpload = () => {} }) {
+export function createEditor({
+  element,
+  onChange = () => {},
+  onUpload = () => {},
+  onRequestLink = () => Promise.resolve(null),
+  onLinkClick = () => false,
+}) {
   const menu = document.createElement("div");
   menu.className = "slash-menu";
   menu.hidden = true;
@@ -469,6 +577,51 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
     menu.hidden = true;
   };
 
+  /**
+   * Ask for a destination and apply it to the selection (or insert a fresh link).
+   *
+   * The dialog is owned by the app (ui.js) because it needs the shared modal styling and the
+   * i18n strings; editor.js only knows how to put the result into the document.
+   */
+  const startLink = async () => {
+    if (!editor) return;
+    const { from, to, empty } = editor.state.selection;
+    const selected = empty ? "" : editor.state.doc.textBetween(from, to, " ");
+    const result = await onRequestLink({ text: selected });
+    if (!result || !result.href) return;
+    const href = result.href;
+    const label = (result.text || "").trim();
+    const finish = () => {
+      // Leave the caret after the link with no stored mark, so the next keystroke is plain
+      // text instead of silently joining the link.
+      const end = editor.state.selection.to;
+      editor.chain().focus().setTextSelection(end).unsetMark("link").run();
+    };
+    if (empty) {
+      editor
+        .chain()
+        .focus()
+        .insertContent({ type: "text", text: label || href, marks: [{ type: "link", attrs: { href } }] })
+        .run();
+      finish();
+      return;
+    }
+    if (label && label !== selected) {
+      editor
+        .chain()
+        .focus()
+        .insertContentAt(
+          { from, to },
+          { type: "text", text: label, marks: [{ type: "link", attrs: { href } }] },
+        )
+        .run();
+      finish();
+      return;
+    }
+    editor.chain().focus().setTextSelection({ from, to }).setMark("link", { href }).run();
+    finish();
+  };
+
   const applyItem = (item) => {
     if (!slash || !item) return;
     const range = { from: slash.from, to: editor.state.selection.from };
@@ -476,6 +629,11 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
     if (item.action === "image") {
       editor.chain().focus().deleteRange(range).run();
       fileInput.click();
+      return;
+    }
+    if (item.action === "link") {
+      editor.chain().focus().deleteRange(range).run();
+      void startLink();
       return;
     }
     item.command(editor.chain().focus().deleteRange(range)).run();
@@ -555,7 +713,7 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
       onUpload("done");
     } catch (error) {
       console.error(error);
-      onUpload("error");
+      onUpload("error", error?.message || "");
     }
   };
 
@@ -570,7 +728,19 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
         if (file) files.push(file);
       }
     }
-    if (files.length === 0) return false;
+    if (files.length === 0) {
+      // Pasting a URL over selected words links them instead of replacing them. Only clear
+      // targets qualify: a URL, mailto:, or a path that names a note, never a stray word.
+      const pasted = (clipboard.getData("text/plain") || "").trim();
+      const isURL = /^(?:https?:\/\/|mailto:)\S+$/i.test(pasted);
+      const isNote = /^[\w\-.~/]+\.md$/i.test(pasted) && pasted.includes("/");
+      if (pasted && (isURL || isNote) && !editor.state.selection.empty) {
+        event.preventDefault();
+        editor.chain().focus().setMark("link", { href: pasted }).run();
+        return true;
+      }
+      return false;
+    }
     event.preventDefault();
     files.forEach((file) => {
       void uploadImage(file);
@@ -579,6 +749,12 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
   };
 
   const handleKeyDown = (_view, event) => {
+    // Ctrl/Cmd+K is the app's search; the link dialog needs its own combination.
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      void startLink();
+      return true;
+    }
     if (menu.hidden || !slash) return false;
     if (event.key === "ArrowDown") {
       slash.index = (slash.index + 1) % slash.items.length;
@@ -623,6 +799,7 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
       TaskList,
       TaskItem.configure({ nested: true }),
       Image.configure({ inline: false, allowBase64: false }),
+      Link,
       Placeholder.configure({ placeholder: t("editor.placeholder") }),
       MarkdownTable.configure({ resizable: false }),
       TableRow,
@@ -643,6 +820,16 @@ export function createEditor({ element, onChange = () => {}, onUpload = () => {}
       transformPastedHTML: stripMergedCells,
       handlePaste,
       handleKeyDown,
+      // A click on a link belongs to the app: notes open in place, web links in a new tab.
+      // Returning false leaves fragments and anything the app does not claim to the browser.
+      handleClick: (_view, _pos, event) => {
+        const anchor = event.target.closest ? event.target.closest("a[href]") : null;
+        if (!anchor) return false;
+        const href = anchor.getAttribute("href");
+        if (!href || !onLinkClick(href)) return false;
+        event.preventDefault();
+        return true;
+      },
     },
     onUpdate: () => {
       syncSlashMenu();

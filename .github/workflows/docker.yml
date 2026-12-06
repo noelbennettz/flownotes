@@ -76,7 +76,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
           labels: |
             org.opencontainers.image.title=Flow Notes
-            org.opencontainers.image.description=Self-hosted, offline-first Markdown notes
+            org.opencontainers.image.description=Self-hosted Markdown notes
             org.opencontainers.image.licenses=MIT
 
       - name: Build and push
@@ -103,6 +103,50 @@ jobs:
             echo "${{ steps.meta.outputs.tags }}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Fast behavioural checks: a real uvicorn, a throwaway data directory, no browser. The image
+  # build proves "it starts"; this job proves the round-trip, the trash and the ops surface.
+  checks:
+    name: Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: python3 -m pip install --quiet -r requirements.txt black
+
+      - name: Format and syntax
+        run: |
+          python3 -m py_compile app/*.py
+          python3 -m black --check app/
+          for f in static/app.js static/editor.js static/settings.js static/ui.js static/i18n.js; do
+            node --input-type=module --check < "$f"
+          done
+
+      - name: OpenAPI artifact is current
+        run: python3 scripts/dump-openapi.py --check
+
+      - name: No outbound URLs
+        run: |
+          if grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js \
+            static/settings.js static/ui.js static/i18n.js static/vendor/app.css \
+            Dockerfile docker-compose.yml requirements.txt |
+            grep -v -e '127\.0\.0\.1' -e 'localhost'; then
+            echo "the app must not reference external URLs" >&2
+            exit 1
+          fi
+
+      - name: Behaviour
+        run: |
+          python3 tests/verify.py
+          python3 tests/link_check.py
+          python3 tests/trash_check.py
+          python3 tests/ops_check.py
+          python3 tests/uploads.py
+          python3 tests/paste_checks.py
+          python3 tests/table_corpus.py
 
   # Actually boot the image and exercise setup/login/notes/search, so a broken
   # Dockerfile or a missing dependency fails the run instead of the user's server.

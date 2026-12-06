@@ -52,13 +52,16 @@ for f in static/app.js static/editor.js static/settings.js static/ui.js static/i
   node --input-type=module --check < "$f" || exit 1
 done
 actionlint .github/workflows/*.yml          # if installed
+python3 tests/verify.py                     # the behaviour checks (needs Chrome for some)
 grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/settings.js \
-  static/ui.js static/i18n.js static/vendor/app.css Dockerfile docker-compose.yml requirements.txt
+  static/ui.js static/i18n.js static/vendor/app.css Dockerfile docker-compose.yml requirements.txt |
+  grep -v -e '127\.0\.0\.1' -e 'localhost'
 ```
 
-The last command must print nothing: the app has to stay fully offline. `static/vendor/editor.bundle.js`
-is the only file allowed to contain third-party URL strings (ProseMirror error messages and
-markdown-it linkify templates).
+The last command must print nothing: the app has to stay fully offline. (The two filtered
+addresses are the compose healthcheck probe, which never leaves the container.)
+`static/vendor/editor.bundle.js` is the only file allowed to contain third-party URL strings
+(ProseMirror error messages and markdown-it linkify templates).
 
 Rebuilding the editor bundle is only needed when you change the Tiptap dependencies or the
 export list:

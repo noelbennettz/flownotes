@@ -10,13 +10,16 @@ fetched from the network at runtime — no CDN, no web fonts, no remote icons.
 - **Plain files.** One Markdown file per note, one folder per sidebar folder. Edit them with
   any editor; the tree and the index catch up.
 - **Multi-user.** Every account owns `data/notes/<name>/` and `data/uploads/<name>/`; the index
-  is isolated by owner. Administrators create, disable and delete accounts, and reset passwords;
-  “Sign out everywhere” revokes every session of an account at once.
+  is isolated by owner. Administrators create, disable and delete accounts, reset passwords and
+  set a per-account upload limit (0 = unlimited), and “Sign out everywhere” revokes every session
+  of an account at once.
 - **Editor.** Tiptap with Markdown round-tripping: headings, lists, task lists, code blocks
   (highlighted), GFM tables with column alignment, quotes, dividers,
-  bold/italic/strikethrough/inline code, images. `/` opens the command menu, `# ` / `- ` / `1. `
-  / `> ` / `---` and a fence (` ``` ` + space) convert as you type; pasted screenshots are
-  uploaded automatically, and edits autosave 600 ms after the last keystroke.
+  bold/italic/strikethrough/inline code, links, images. `/` opens the command menu, `# ` / `- `
+  / `1. ` / `> ` / `---` and a fence (` ``` ` + space) convert as you type; pasted screenshots are
+  uploaded automatically, and edits autosave 600 ms after the last keystroke. A link to another
+  `.md` note in the same account opens that note in the app; `/link`, `Ctrl/Cmd+Shift+K` and
+  pasting a URL over selected words all create a link.
   Every save quotes the version it started from: if another device or an SSH edit wrote the file
   first, edits in different places are merged; edits that touch the same lines keep one text and
   store the other as a `(conflict …)` note. This is a safety net for races, not collaboration —
@@ -29,6 +32,9 @@ fetched from the network at runtime — no CDN, no web fonts, no remote icons.
   back to the same note.
 - **No default account.** The first visit is a setup wizard; an optional token keeps strangers
   from claiming the instance.
+- **Recently deleted.** Deleting a note or folder moves it under `data/notes/<account>/.trash/`,
+  so one click (or the snackbar's Undo) brings it back; the trash sits in the sidebar's footer.
+  Administrators set how long deleted notes are kept — 7 days by default, 1–365 days, or forever.
 - **First note.** A new account starts with a welcome note in the language of the first sign-in
   (English, Chinese, Arabic, French, Russian or Spanish), so nothing opens in a language the
   person may not read.
@@ -96,7 +102,9 @@ the compose file (uid 0 maps back to you). [DOCS.md](DOCS.md#troubleshooting) ha
 data/
 ├── notes/<account>/…          # Markdown; folders are the sidebar
 ├── notes/<account>/.welcome-seeded  # marker: the seed note was already offered
+├── notes/<account>/.trash/…   # deleted notes, kept until the retention period ends
 ├── uploads/<account>/…        # images from paste or upload
+├── settings.json              # server settings (trash retention), mode 0600
 ├── index.db                   # accounts + FTS5 index (rebuildable)
 ├── .session-secret            # cookie signing key (0600)
 └── trash/<account>-<stamp>/   # files from deleted accounts
@@ -130,11 +138,12 @@ The same workflow keeps the Actions tab small: `scripts/prune-runs.sh 3` deletes
 of the workflow, at the start of the build and again in a `prune` job that runs even when an
 earlier job failed.
 
-Offline check (should print nothing):
+Offline check (should print nothing; the loopback probe in the healthcheck is filtered out):
 
 ```bash
 grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/settings.js \
-  static/ui.js static/i18n.js static/vendor/app.css Dockerfile docker-compose.yml requirements.txt
+  static/ui.js static/i18n.js static/vendor/app.css Dockerfile docker-compose.yml requirements.txt |
+  grep -v -e '127\.0\.0\.1' -e 'localhost'
 ```
 
 ## Security

@@ -12,6 +12,7 @@ const outfile = resolve(here, "../static/vendor/editor.bundle.js");
 
 const entry = `
 import { Editor } from "@tiptap/core";
+import { Mark, mergeAttributes } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import TaskList from "@tiptap/extension-task-list";
 import TaskItem from "@tiptap/extension-task-item";
@@ -54,7 +55,7 @@ const languages = {
   kotlin, markdown, php, python, ruby, rust, sql, typescript, xml, yaml,
 };
 
-export { Editor, StarterKit, TaskList, TaskItem, Image, Placeholder, Markdown,
+export { Editor, Mark, mergeAttributes, StarterKit, TaskList, TaskItem, Image, Placeholder, Markdown,
          Table, TableRow, TableHeader, TableCell, CodeBlockLowlight,
          createLowlight, languages, Plugin, PluginKey, Decoration, DecorationSet };
 `;

@@ -14,7 +14,7 @@ import argparse
 import getpass
 import sys
 
-from . import database, file_ops, users
+from . import database, file_ops, settings, users
 
 
 def _prepare() -> None:
@@ -72,6 +72,62 @@ def _cmd_create(username: str) -> int:
     return 0
 
 
+def _cmd_prune_trash(days: int | None, dry_run: bool) -> int:
+    """Delete trash folders past the retention period, for every account."""
+    keep = settings.load()["trash_retention_days"] if days is None else days
+    if keep <= 0:
+        print("Retention is off (0 days); nothing to prune.")
+        return 0
+    total = 0
+    for user in users.list_users():
+        root = file_ops.user_root(user.username)
+        if dry_run:
+            for stamp_dir in file_ops.expired_trash_folders(root, keep):
+                print(f"would remove {user.username}: {stamp_dir.name}")
+                total += 1
+            continue
+        total += file_ops.purge_trash(root, keep)
+    verb = "would remove" if dry_run else "removed"
+    print(f"{verb} {total} trash folder(s) older than {keep} day(s).")
+    return 0
+
+
+def _cmd_quota(username: str, value: str) -> int:
+    """Set a per-account upload limit: megabytes, 0 for unlimited, `default` to inherit."""
+    clean = username.strip().lower()
+    if users.get_user(clean) is None:
+        print(f"Account {clean} not found; run list to see existing accounts.", file=sys.stderr)
+        return 1
+    if value == "default":
+        users.set_quota(clean, None)
+        print(f"{clean} inherits FLOWNOTES_UPLOAD_QUOTA_MB.")
+        return 0
+    try:
+        megabytes = int(value)
+    except ValueError:
+        print("Use a whole number of megabytes, or 'default'.", file=sys.stderr)
+        return 1
+    if megabytes < 0:
+        print("The limit cannot be negative.", file=sys.stderr)
+        return 1
+    users.set_quota(clean, megabytes)
+    print(f"{clean}: {'unlimited' if megabytes == 0 else f'{megabytes} MB'}")
+    return 0
+
+
+def _cmd_gc_uploads(apply: bool) -> int:
+    """List (or delete) uploads that no note mentions any more."""
+    total = 0
+    for user in users.list_users():
+        result = file_ops.gc_uploads(user.username, dry_run=not apply)
+        for name in result["removed"]:
+            print(("removed " if apply else "would remove ") + f"{user.username}/{name}")
+        total += len(result["removed"])
+    verb = "removed" if apply else "would remove"
+    print(f"{verb} {total} unreferenced upload(s).")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.cli", description="flownotes rescue tool")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -88,6 +144,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     create.add_argument("username")
 
+    prune = sub.add_parser(
+        "prune-trash", help="delete trashed notes older than the retention setting"
+    )
+    prune.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="override the stored retention for this run (0 disables pruning)",
+    )
+    prune.add_argument("--dry-run", action="store_true", help="only report what would go")
+
+    gc = sub.add_parser(
+        "gc-uploads", help="list uploads no note references (deletes them with --apply)"
+    )
+    gc.add_argument("--apply", action="store_true", help="delete the files instead of listing")
+
+    quota = sub.add_parser(
+        "quota", help="per-account upload limit in MB (0 = unlimited, 'default' = inherit)"
+    )
+    quota.add_argument("username")
+    quota.add_argument("value")
+
     args = parser.parse_args(argv)
     _prepare()
 
@@ -97,6 +175,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_passwd(args.username)
     if args.command == "create":
         return _cmd_create(args.username)
+    if args.command == "prune-trash":
+        return _cmd_prune_trash(args.days, args.dry_run)
+    if args.command == "gc-uploads":
+        return _cmd_gc_uploads(args.apply)
+    if args.command == "quota":
+        return _cmd_quota(args.username, args.value)
     parser.print_help()
     return 1
 

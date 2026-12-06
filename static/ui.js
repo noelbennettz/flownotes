@@ -222,7 +222,85 @@ export function askText({
   });
 }
 
-export function confirmAction({ title = "", body = "", confirmLabel = "", danger = false } = {}) {
+/**
+ * Two-field dialog for the link mark: the visible text and the destination.
+ *
+ * askText cannot do this — a link needs both halves at once, and the destination has to be
+ * validated separately from the label (an empty destination means "no link", not "link to ''").
+ */
+export function askLink({ text = "", href = "" } = {}) {
+  const scrim = document.getElementById("link-dialog");
+  if (!scrim) return Promise.resolve(null);
+
+  const textInput = scrim.querySelector("#link-text");
+  const hrefInput = scrim.querySelector("#link-href");
+  const ok = scrim.querySelector("#link-confirm");
+  const cancel = scrim.querySelector("#link-cancel");
+
+  scrim.querySelector("#link-title").textContent = t("dialog.link.title");
+  scrim.querySelector("#link-text-label").textContent = t("dialog.link.text");
+  scrim.querySelector("#link-href-label").textContent = t("dialog.link.href");
+  scrim.querySelector("#link-helper").textContent = t("dialog.link.helper");
+  textInput.value = text;
+  hrefInput.value = href;
+  ok.textContent = t("dialog.link.insert");
+  cancel.textContent = t("common.cancel");
+
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const close = (result) => {
+      controller.abort();
+      scrim.hidden = true;
+      resolve(result);
+    };
+    const read = () => {
+      const destination = hrefInput.value.trim();
+      if (!destination) return null;
+      return { text: textInput.value.trim(), href: destination };
+    };
+
+    ok.addEventListener("click", () => close(read()), { signal });
+    cancel.addEventListener("click", () => close(null), { signal });
+    scrim.addEventListener(
+      "mousedown",
+      (event) => {
+        if (event.target === scrim) close(null);
+      },
+      { signal },
+    );
+    scrim.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key === "Enter" && event.target !== cancel) {
+          event.preventDefault();
+          close(read());
+        }
+      },
+      { signal },
+    );
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key === "Escape") close(null);
+      },
+      { signal },
+    );
+
+    scrim.hidden = false;
+    // A selected label is already there, so the caret belongs in the destination field.
+    (text ? hrefInput : textInput).focus();
+    if (text) hrefInput.select();
+  });
+}
+
+export function confirmAction({
+  title = "",
+  body = "",
+  confirmLabel = "",
+  cancelLabel = "",
+  danger = false,
+} = {}) {
   const scrim = document.getElementById("confirm-dialog");
   if (!scrim) return Promise.resolve(false);
 
@@ -231,7 +309,7 @@ export function confirmAction({ title = "", body = "", confirmLabel = "", danger
   const ok = scrim.querySelector("#confirm-ok");
   const cancel = scrim.querySelector("#confirm-cancel");
   ok.textContent = confirmLabel || t("common.confirm");
-  cancel.textContent = t("common.cancel");
+  cancel.textContent = cancelLabel || t("common.cancel");
   ok.className = danger ? "m3-btn m3-btn--danger" : "m3-btn m3-btn--filled";
 
   return new Promise((resolve) => {

@@ -105,6 +105,19 @@
         </nav>
 
         <div class="drawer__foot">
+          <button class="nav-item" id="btn-trash" type="button">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+              <path
+                d="M5 7h14M9.5 7V5.2h5V7M6.8 7l.6 12h9.2l.6-12"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span data-i18n="sidebar.trash">Recently deleted</span>
+          </button>
           <a class="nav-item" href="/settings" id="btn-settings">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
               <path
@@ -390,6 +403,25 @@
           </button>
         </section>
 
+        <section class="settings-card" id="storage-card" aria-labelledby="card-storage" hidden>
+          <h2 id="card-storage" data-i18n="settings.storage">Deleted notes</h2>
+          <p class="m3-body-medium" data-i18n="settings.storageHint">
+            Deleted notes wait in the trash before they are removed for good.
+          </p>
+          <label class="m3-field" for="trash-retention">
+            <span class="m3-field__label" data-i18n="settings.trashDays">
+              Keep deleted notes for (days)
+            </span>
+            <input id="trash-retention" type="number" min="0" max="365" step="1" inputmode="numeric" />
+          </label>
+          <p class="m3-field__helper" data-i18n="settings.trashHint">0 keeps them forever.</p>
+          <div class="settings-actions">
+            <button class="m3-btn m3-btn--filled" id="btn-save-trash" type="button" data-i18n="settings.save">
+              Save
+            </button>
+          </div>
+        </section>
+
         <section class="settings-card" aria-labelledby="card-data">
           <h2 id="card-data" data-i18n="settings.data">Data</h2>
           <p class="m3-body-medium" data-i18n="settings.dataHint">
@@ -451,6 +483,43 @@
         <div class="dialog__actions">
           <button class="m3-btn m3-btn--text" id="input-cancel" type="button">Cancel</button>
           <button class="m3-btn m3-btn--filled" id="input-confirm" type="button">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog-scrim" id="link-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="link-title">
+        <h2 class="dialog__title" id="link-title">Insert link</h2>
+        <label class="m3-field" for="link-text">
+          <span class="m3-field__label" id="link-text-label">Text</span>
+          <input id="link-text" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="m3-field" for="link-href">
+          <span class="m3-field__label" id="link-href-label">URL or note path</span>
+          <input id="link-href" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <p class="m3-field__helper" id="link-helper">
+          A URL, or a note path such as work/report.md that opens in the app.
+        </p>
+        <div class="dialog__actions">
+          <button class="m3-btn m3-btn--text" id="link-cancel" type="button">Cancel</button>
+          <button class="m3-btn m3-btn--filled" id="link-confirm" type="button">Insert</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog-scrim" id="trash-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="trash-title">
+        <h2 class="dialog__title" id="trash-title" data-i18n="trash.title">Recently deleted</h2>
+        <p class="dialog__body" id="trash-hint"></p>
+        <div class="user-list" id="trash-list"></div>
+        <div class="dialog__actions">
+          <button class="m3-btn m3-btn--text" id="trash-empty" type="button" data-i18n="trash.empty">
+            Empty trash
+          </button>
+          <button class="m3-btn m3-btn--filled" id="trash-close" type="button" data-i18n="common.close">
+            Close
+          </button>
         </div>
       </div>
     </div>

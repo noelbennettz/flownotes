@@ -88,6 +88,20 @@ CREATE TABLE IF NOT EXISTS notes_state (
 """
 
 
+SCHEMA_VERSION = 3
+
+
+def schema_version() -> int:
+    with _lock, connect() as conn:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def set_schema_version(version: int) -> None:
+    """Stamp the file; the lifespan does this after snapshotting the accounts."""
+    with _lock, connect() as conn:
+        conn.execute(f"PRAGMA user_version = {int(version)}")
+
+
 def _has_owner_column(conn: sqlite3.Connection) -> bool:
     try:
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(notes_fts)")]
@@ -317,17 +331,18 @@ def _fts_expression(query: str) -> str:
     return " ".join(safe)
 
 
-def search_notes(owner: str, query: str) -> list[dict]:
-    """FTS5 MATCH + snippet(), 20 results max; falls back to LIKE when FTS misses.
+def search_notes(owner: str, query: str, *, offset: int = 0, limit: int = MAX_RESULTS) -> dict:
+    """FTS5 MATCH + snippet(); returns {"results": [...], "has_more": bool}.
 
     unicode61 treats a run of CJK characters as one token, so “todo” never matches
     inside “todo list” unless it is a prefix. When FTS returns nothing we retry with
-    a LIKE substring scan so CJK queries still work.
+    a LIKE substring scan so CJK queries still work. One extra row is fetched to answer
+    has_more without a second count query, which would be a full scan on the LIKE path.
     """
     term = (query or "").strip()
     expression = _fts_expression(term)
     if not expression:
-        return []
+        return {"results": [], "has_more": False}
 
     sql = """
         SELECT path, title,
@@ -335,26 +350,31 @@ def search_notes(owner: str, query: str) -> list[dict]:
         FROM notes_fts
         WHERE notes_fts MATCH ? AND owner = ?
         ORDER BY rank
-        LIMIT ?
+        LIMIT ? OFFSET ?
     """
     with _lock, connect() as conn:
         try:
-            rows = conn.execute(sql, (SNIPPET_TOKENS, expression, owner, MAX_RESULTS)).fetchall()
+            rows = conn.execute(
+                sql, (SNIPPET_TOKENS, expression, owner, limit + 1, offset)
+            ).fetchall()
         except sqlite3.Error:
             rows = []
+        has_more = len(rows) > limit
         results: list[dict] = []
-        for row in rows:
+        for row in rows[:limit]:
             snippet = html.escape(row["snippet"] or "", quote=False)
             snippet = snippet.replace("&lt;mark&gt;", "<mark>").replace("&lt;/mark&gt;", "</mark>")
             results.append({"path": row["path"], "title": row["title"], "snippet": snippet})
         if results:
-            return results
-        return _like_search(conn, owner, term)
+            return {"results": results, "has_more": has_more}
+        return _like_search(conn, owner, term, offset=offset, limit=limit)
 
 
-def _like_search(conn: sqlite3.Connection, owner: str, term: str) -> list[dict]:
+def _like_search(
+    conn: sqlite3.Connection, owner: str, term: str, *, offset: int = 0, limit: int = MAX_RESULTS
+) -> dict:
     if not term:
-        return []
+        return {"results": [], "has_more": False}
     escaped_term = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     pattern = f"%{escaped_term}%"
     rows = conn.execute(
@@ -362,18 +382,22 @@ def _like_search(conn: sqlite3.Connection, owner: str, term: str) -> list[dict]:
         SELECT path, title, content FROM notes_fts
         WHERE owner = ? AND (title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')
         ORDER BY path
-        LIMIT ?
+        LIMIT ? OFFSET ?
         """,
-        (owner, pattern, pattern, MAX_RESULTS),
+        (owner, pattern, pattern, limit + 1, offset),
     ).fetchall()
-    return [
-        {
-            "path": row["path"],
-            "title": row["title"],
-            "snippet": _highlight(row["content"] or "", term),
-        }
-        for row in rows
-    ]
+    has_more = len(rows) > limit
+    return {
+        "results": [
+            {
+                "path": row["path"],
+                "title": row["title"],
+                "snippet": _highlight(row["content"] or "", term),
+            }
+            for row in rows[:limit]
+        ],
+        "has_more": has_more,
+    }
 
 
 def _highlight(content: str, term: str, radius: int = 40) -> str:

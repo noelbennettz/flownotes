@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import os
 import secrets
 import shutil
 import sqlite3
+import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import database, file_ops
 
@@ -23,6 +28,7 @@ SCRYPT_P = 1
 DKLEN = 32
 MIN_PASSWORD = 8
 
+# quota_mb: NULL inherits FLOWNOTES_UPLOAD_QUOTA_MB, 0 means unlimited, >0 is a cap in MB.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     username TEXT PRIMARY KEY,
@@ -30,7 +36,8 @@ CREATE TABLE IF NOT EXISTS users (
     is_admin INTEGER NOT NULL DEFAULT 0,
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
-    token_version INTEGER NOT NULL DEFAULT 1
+    token_version INTEGER NOT NULL DEFAULT 1,
+    quota_mb INTEGER
 );
 """
 
@@ -46,6 +53,7 @@ class User:
     disabled: bool
     created_at: float
     token_version: int
+    quota_mb: int | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -54,16 +62,22 @@ class User:
             "disabled": self.disabled,
             "created_at": int(self.created_at),
             "token_version": self.token_version,
+            "quota_mb": self.quota_mb,
         }
 
 
 def _row_to_user(row: sqlite3.Row) -> User:
+    try:
+        quota = row["quota_mb"]
+    except (IndexError, KeyError):
+        quota = None
     return User(
         username=row["username"],
         is_admin=bool(row["is_admin"]),
         disabled=bool(row["disabled"]),
         created_at=float(row["created_at"]),
         token_version=int(row["token_version"]),
+        quota_mb=None if quota is None else int(quota),
     )
 
 
@@ -96,9 +110,62 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def ensure_schema() -> None:
-    """Create the users table; no account is created automatically. The first administrator comes from /setup or the CLI."""
+    """Create the users table and add columns introduced after it shipped.
+
+    `CREATE TABLE IF NOT EXISTS` cannot add a column to an existing table, so every later
+    column needs an explicit ALTER guarded by a PRAGMA check. The lifespan snapshots the
+    accounts to data/accounts-backup.json before it stamps a new schema version, so an ALTER
+    that goes wrong still leaves a copy of the table behind.
+    """
     with database._lock, database.connect() as conn:
         conn.executescript(SCHEMA)
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(users)")]
+        if "quota_mb" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN quota_mb INTEGER")
+
+
+ACCOUNTS_BACKUP_NAME = "accounts-backup.json"
+
+
+def export_accounts() -> list[dict]:
+    with database._lock, database.connect() as conn:
+        rows = conn.execute("SELECT * FROM users").fetchall()
+    return [
+        {
+            "username": row["username"],
+            "password_hash": row["password_hash"],
+            "is_admin": bool(row["is_admin"]),
+            "disabled": bool(row["disabled"]),
+            "created_at": row["created_at"],
+            "token_version": row["token_version"],
+        }
+        for row in rows
+    ]
+
+
+def snapshot() -> Path | None:
+    """Write every account (hashes included) to data/accounts-backup.json, mode 0600.
+
+    The file exists for one reason: accounts live in index.db, which is otherwise derived data,
+    so a schema change is the one moment they could be lost. It is written with os.replace, it
+    never leaves the data directory, and it is skipped when there is nothing to back up.
+    """
+    accounts = export_accounts()
+    if not accounts:
+        return None
+    target = file_ops.DATA_DIR / ACCOUNTS_BACKUP_NAME
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".accounts-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "accounts": accounts}, handle, indent=1)
+            handle.write("\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return target
 
 
 def count_users() -> int:
@@ -213,6 +280,17 @@ def set_disabled(username: str, disabled: bool) -> None:
             "UPDATE users SET disabled = ?, token_version = token_version + 1 WHERE username = ?",
             (1 if disabled else 0, clean),
         )
+
+
+def set_quota(username: str, quota_mb: int | None) -> None:
+    """Set a per-account upload cap: `None` inherits the environment default, 0 is unlimited."""
+    clean = file_ops.sanitize_username(username)
+    if get_user(clean) is None:
+        raise UserError("User not found")
+    if quota_mb is not None and quota_mb < 0:
+        raise UserError("The storage limit cannot be negative")
+    with database._lock, database.connect() as conn:
+        conn.execute("UPDATE users SET quota_mb = ? WHERE username = ?", (quota_mb, clean))
 
 
 def delete_user(username: str) -> str | None:

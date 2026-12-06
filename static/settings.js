@@ -26,6 +26,8 @@ const ICONS = {
   play: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M9 6.5l9 5.5-9 5.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>',
   trash:
     '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 7h14M9.5 7V5.2h5V7M6.8 7l.6 12h9.2l.6-12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  storage:
+    '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M5 17a5 5 0 0 1 1.3-9.8A6 6 0 0 1 18 9.5 4 4 0 0 1 18.5 17z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M5 17h13.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>',
 };
 
 const els = {
@@ -43,6 +45,9 @@ const els = {
   usersCard: document.getElementById("users-card"),
   userList: document.getElementById("user-list"),
   addUser: document.getElementById("btn-add-user"),
+  storageCard: document.getElementById("storage-card"),
+  trashRetention: document.getElementById("trash-retention"),
+  saveTrash: document.getElementById("btn-save-trash"),
   exportButton: document.getElementById("btn-settings-export"),
   resync: document.getElementById("btn-resync"),
   logout: document.getElementById("btn-logout"),
@@ -140,9 +145,37 @@ async function loadMe() {
   applyAccountText();
   if (me.is_admin) {
     els.usersCard.hidden = false;
-    await loadUsers();
+    els.storageCard.hidden = false;
+    await Promise.all([loadUsers(), loadServerSettings()]);
   }
   return me;
+}
+
+async function loadServerSettings() {
+  try {
+    const data = await apiJson("/api/admin/settings");
+    els.trashRetention.value = String(data.trash_retention_days ?? 7);
+  } catch (error) {
+    showSnackbar(error.message);
+  }
+}
+
+async function saveTrashRetention() {
+  const days = Number.parseInt(els.trashRetention.value, 10);
+  if (!Number.isInteger(days) || days < 0 || days > 365) {
+    showSnackbar(t("settings.trashRange"));
+    return;
+  }
+  try {
+    const data = await apiJson("/api/admin/settings", {
+      method: "PATCH",
+      body: { trash_retention_days: days },
+    });
+    els.trashRetention.value = String(data.trash_retention_days);
+    showSnackbar(t("settings.saved"));
+  } catch (error) {
+    showSnackbar(error.message);
+  }
 }
 
 async function loadUsers() {
@@ -168,6 +201,13 @@ function actionButton(icon, label, handler, { disabled = false, reason = "" } = 
   return button;
 }
 
+function formatSize(bytes) {
+  if (!bytes) return "0 KB";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function renderUsers(users) {
   els.userList.textContent = "";
   const activeAdmins = users.filter((user) => user.is_admin && !user.disabled).length;
@@ -190,9 +230,14 @@ function renderUsers(users) {
     name.textContent = user.username + (isSelf ? ` ${t("settings.you")}` : "");
     const meta = document.createElement("p");
     meta.className = "user-row__meta";
+    const used = formatSize(user.usage_bytes || 0);
+    const limit = user.effective_quota_mb || 0;
     meta.textContent = [
       user.is_admin ? t("settings.role.admin") : t("settings.role.user"),
       user.disabled ? t("settings.status.disabled") : t("settings.status.active"),
+      limit > 0
+        ? t("settings.quota.usage", { used, limit: `${limit} MB` })
+        : t("settings.quota.used", { used }),
     ].join(" · ");
     text.append(name, meta);
 
@@ -200,6 +245,7 @@ function renderUsers(users) {
     actions.className = "user-row__actions";
     actions.append(
       actionButton(ICONS.key, t("settings.action.resetPassword"), () => resetPassword(user)),
+      actionButton(ICONS.storage, t("settings.action.quota"), () => setQuota(user)),
       actionButton(
         ICONS.shield,
         user.is_admin ? t("settings.action.demote") : t("settings.action.promote"),
@@ -229,6 +275,30 @@ function renderUsers(users) {
 async function patchUser(username, payload) {
   await apiFetch(`/api/admin/users/${encodeURIComponent(username)}`, { method: "PATCH", body: payload });
   await loadUsers();
+}
+
+/** Per-account upload cap; 0 means unlimited, and the value counts megabytes. */
+async function setQuota(user) {
+  const value = await askText({
+    title: t("settings.quota.title", { name: user.username }),
+    label: t("settings.quota.label"),
+    body: t("settings.quota.helper"),
+    value: String(user.effective_quota_mb ?? 0),
+    inputType: "number",
+    confirmLabel: t("settings.quota.save"),
+  });
+  if (value === null) return;
+  const megabytes = Number.parseInt(value, 10);
+  if (!Number.isInteger(megabytes) || megabytes < 0 || megabytes > 10240) {
+    showSnackbar(t("settings.quota.range"));
+    return;
+  }
+  try {
+    await patchUser(user.username, { quota_mb: megabytes });
+    showSnackbar(t("settings.quota.updated"));
+  } catch (error) {
+    showSnackbar(error.message);
+  }
 }
 
 async function resetPassword(user) {
@@ -329,6 +399,7 @@ async function addUser() {
 }
 
 els.addUser.addEventListener("click", () => void addUser());
+els.saveTrash.addEventListener("click", () => void saveTrashRetention());
 
 els.passwordForm.addEventListener("submit", async (event) => {
   event.preventDefault();

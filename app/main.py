@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -48,7 +49,9 @@ from pydantic import BaseModel
 from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 
-from . import database, file_ops, users, welcome
+from . import database, file_ops, settings, users, welcome
+
+logger = logging.getLogger("flownotes")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
@@ -68,6 +71,11 @@ SESSION_COOKIE = "flownotes_session"
 SESSION_MAX_AGE = 60 * 60 * 24 * 7
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+# 0 (the default) means no per-account limit; images are shared by every note, so the only
+# other cap is the disk itself.
+MAX_UPLOAD_QUOTA_BYTES = int(os.environ.get("FLOWNOTES_UPLOAD_QUOTA_MB", "0") or 0) * 1024 * 1024
+# Upper bound for a per-account setting (10 GB); the value is MB, 0 means unlimited.
+MAX_QUOTA_MB = 10240
 # Uploads are streamed in 1 MiB chunks so a 20 MB image never sits in RAM whole.
 UPLOAD_CHUNK = 1024 * 1024
 # SVG can carry scripts; serving it same-origin would be XSS, so it is excluded.
@@ -311,8 +319,72 @@ async def _sync_loop() -> None:
                 continue
 
 
+TRASH_SWEEP_INTERVAL = 3600
+_instance_lock = None
+
+
+def _acquire_instance_lock() -> None:
+    """Refuse a second process on the same data directory.
+
+    The login throttle, the active-owner map, the tree cache and the sync loop all live in
+    memory, so `uvicorn --workers 4` silently breaks them instead of failing loudly. The lock is
+    an flock on data/.lock: only one process can hold it, and the second one exits with a
+    message that names the cause. FLOWNOTES_ALLOW_MULTI=1 is the escape hatch for development.
+    """
+    global _instance_lock
+    if os.environ.get("FLOWNOTES_ALLOW_MULTI") == "1":
+        return
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - the image and the supported platforms are POSIX
+        return
+    path = file_ops.DATA_DIR / ".lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+")
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise RuntimeError(
+            "Another Flow Notes process already uses this data directory. The app keeps state "
+            "in memory and must run as one process: remove --workers (or set "
+            "FLOWNOTES_ALLOW_MULTI=1 for a development instance)."
+        ) from exc
+    _instance_lock = handle
+
+
+def _purge_trash_once() -> int:
+    """Delete every account's trash folders past the retention period."""
+    keep = settings.load()["trash_retention_days"]
+    if keep <= 0:
+        return 0
+    removed = 0
+    for account in users.list_users():
+        try:
+            removed += file_ops.purge_trash(file_ops.user_root(account.username), keep)
+        except OSError:
+            continue
+    return removed
+
+
+async def _trash_loop() -> None:
+    """Hourly sweep, so a deleted note disappears for good without a cron job."""
+    while True:
+        await asyncio.sleep(TRASH_SWEEP_INTERVAL)
+        try:
+            await to_thread.run_sync(_purge_trash_once)
+        except (OSError, RuntimeError):
+            continue
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    logging.basicConfig(
+        level=os.environ.get("FLOWNOTES_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    _acquire_instance_lock()
+    logger.info("starting; data=%s", file_ops.DATA_DIR)
     to_thread.current_default_thread_limiter().total_tokens = MAX_WORKER_THREADS
     file_ops.ensure_dirs()
     try:
@@ -323,6 +395,18 @@ async def lifespan(_app: FastAPI):
             "This usually means files under data/ belong to another uid; make the owner consistent."
         ) from exc
     users.ensure_schema()
+    # The accounts live in this database, so a schema bump snapshots them before it stamps the
+    # new version: that file is the difference between "re-import" and "start over".
+    version = database.schema_version()
+    if version < database.SCHEMA_VERSION:
+        backup = users.snapshot()
+        database.set_schema_version(database.SCHEMA_VERSION)
+        logger.info(
+            "index schema %s -> %s%s",
+            version,
+            database.SCHEMA_VERSION,
+            f"; accounts backed up to {backup.name}" if backup else "",
+        )
 
     # With no accounts we stop at /setup and create nothing automatically.
     if users.count_users() > 0:
@@ -337,13 +421,23 @@ async def lifespan(_app: FastAPI):
         for user in accounts:
             ensure_user_dir(user.username)
             database.sync_all_from_disk(user.username)
+    try:
+        await to_thread.run_sync(_purge_trash_once)
+    except OSError:
+        pass
     syncer = asyncio.create_task(_sync_loop())
+    sweeper = asyncio.create_task(_trash_loop())
     try:
         yield
     finally:
         syncer.cancel()
-        with suppress(asyncio.CancelledError):
-            await syncer
+        sweeper.cancel()
+        for task in (syncer, sweeper):
+            with suppress(asyncio.CancelledError):
+                await task
+        if _instance_lock is not None:
+            _instance_lock.close()
+        logger.info("stopped")
 
 
 app = FastAPI(
@@ -366,6 +460,66 @@ class TextGZipMiddleware(GZipMiddleware):
             await self.app(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
+
+
+# A note is held in memory twice on the way in (JSON body and the decoded string), so a signed-in
+# client could otherwise push a multi-gigabyte body into the process. Uploads have their own
+# 20 MB stream limit; this covers the JSON endpoints that carry note text.
+MAX_NOTE_BODY_BYTES = 8 * 1024 * 1024
+_BODY_LIMITED_PREFIX = "/api/note"
+
+
+async def _too_large(scope, receive, send):
+    response = JSONResponse(
+        {"detail": f"Note body exceeds the {MAX_NOTE_BODY_BYTES // (1024 * 1024)} MB limit"},
+        status_code=413,
+    )
+    await response(scope, receive, send)
+
+
+class BodyLimitMiddleware:
+    """Answer 413 for an oversized note body instead of reading it into memory.
+
+    The body is read here (up to the limit) and replayed to the app, so the check also covers a
+    chunked request that declares no Content-Length. 8 MB is four times the merge ceiling and
+    far above any note written in a text editor.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope["path"].startswith(_BODY_LIMITED_PREFIX):
+            await self.app(scope, receive, send)
+            return
+
+        chunks = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                # Client went away before the body arrived; nothing to answer.
+                return
+            body = message.get("body", b"")
+            total += len(body)
+            if total > MAX_NOTE_BODY_BYTES:
+                await _too_large(scope, receive, send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+
+        payload = b"".join(chunks)
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": payload, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 class SecurityHeadersMiddleware:
@@ -409,6 +563,7 @@ class SecurityHeadersMiddleware:
 # The editor bundle alone is 574 kB and app.css/app.js/i18n.js add another 150 kB; the page
 # shell and the JSON API are text as well. Level 6 is the usual speed/ratio knee.
 app.add_middleware(TextGZipMiddleware, minimum_size=500, compresslevel=6)
+app.add_middleware(BodyLimitMiddleware)
 # Added last, so it is the outermost layer: every response, compressed or not, carries these.
 app.add_middleware(SecurityHeadersMiddleware)
 
@@ -856,6 +1011,7 @@ def _assert_not_throttled(key: tuple[str, str]) -> None:
     address_bucket = _failed_logins[(key[0], "*")]
     _prune_bucket(address_bucket, now)
     if len(bucket) >= FAIL_LIMIT or len(address_bucket) >= FAIL_IP_LIMIT:
+        logger.warning("sign-in throttled for %r from %s", key[1], key[0])
         raise HTTPException(
             status_code=429, detail="Too many failed sign-ins; try again in 5 minutes"
         )
@@ -883,10 +1039,12 @@ def login(payload: LoginPayload, request: Request):
     user = users.authenticate(username, payload.password)
     if user is None:
         _record_failure(key)
+        logger.warning("sign-in failed for %r from %s", username, key[0])
         raise HTTPException(status_code=401, detail="Wrong account or password")
 
     _failed_logins.pop(key, None)
     ensure_workspace(user.username, _request_locale(payload.lang, request))
+    logger.info("signed in %s from %s", user.username, key[0])
     response = JSONResponse({"ok": True, "user": user.as_dict()})
     _issue_session(response, user)
     return response
@@ -911,6 +1069,7 @@ def logout_everywhere(user: users.User = Depends(require_user)):
         users.sign_out_everywhere(user.username)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
+    logger.info("signed out every device for %s", user.username)
     response = JSONResponse({"ok": True})
     response.delete_cookie(SESSION_COOKIE, path="/")
     return response
@@ -933,6 +1092,7 @@ def change_password(payload: PasswordPayload, user: users.User = Depends(require
         raise _http_error(exc) from exc
 
     refreshed = users.get_user(user.username)
+    logger.info("password changed for %s", user.username)
     response = JSONResponse({"ok": True})
     if refreshed is not None:
         # The old cookie is invalid now, so issue a fresh one and keep this tab signed in.
@@ -964,6 +1124,23 @@ def settings_page(request: Request):
     return HTMLResponse(_app_html("settings"))
 
 
+@app.get("/healthz")
+def healthz():
+    """Liveness for the container: the index answers and the notes root is writable.
+
+    Unauthenticated on purpose (docker healthchecks have no session) and it says nothing about
+    the data, only whether this process can serve it.
+    """
+    try:
+        with database.connect() as conn:
+            conn.execute("SELECT 1").fetchone()
+    except sqlite3.Error:
+        return JSONResponse({"ok": False, "index": "unavailable"}, status_code=503)
+    if not os.access(file_ops.NOTES_ROOT, os.W_OK):
+        return JSONResponse({"ok": False, "notes": "not writable"}, status_code=503)
+    return {"ok": True}
+
+
 admin_api = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin)])
 
 
@@ -977,11 +1154,31 @@ class UpdateUserPayload(BaseModel):
     password: str | None = None
     is_admin: bool | None = None
     disabled: bool | None = None
+    # `None` with the field present means "inherit the environment default"; 0 is unlimited.
+    quota_mb: int | None = None
+
+
+def _upload_quota_bytes(user: users.User) -> int:
+    """Per-account cap in bytes: the account's own setting, or the environment default."""
+    if user.quota_mb is not None:
+        return max(0, user.quota_mb) * 1024 * 1024
+    return MAX_UPLOAD_QUOTA_BYTES
 
 
 @admin_api.get("/users")
 def admin_list_users():
-    return {"users": [user.as_dict() for user in users.list_users()]}
+    default_mb = MAX_UPLOAD_QUOTA_BYTES // (1024 * 1024)
+    return {
+        "default_quota_mb": default_mb,
+        "users": [
+            {
+                **user.as_dict(),
+                "usage_bytes": file_ops.uploads_bytes(user.username),
+                "effective_quota_mb": (user.quota_mb if user.quota_mb is not None else default_mb),
+            }
+            for user in users.list_users()
+        ],
+    }
 
 
 @admin_api.post("/users")
@@ -991,6 +1188,7 @@ def admin_create_user(payload: NewUserPayload):
         ensure_user_dir(created.username)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
+    logger.info("administrator created account %s", created.username)
     return {"ok": True, "user": created.as_dict()}
 
 
@@ -1007,9 +1205,19 @@ def admin_update_user(
             if username == admin.username and payload.disabled:
                 raise users.UserError("You cannot disable your own account")
             users.set_disabled(username, payload.disabled)
+        if "quota_mb" in payload.model_fields_set:
+            if payload.quota_mb is not None and payload.quota_mb > MAX_QUOTA_MB:
+                raise users.UserError(f"The storage limit cannot exceed {MAX_QUOTA_MB} MB")
+            users.set_quota(username, payload.quota_mb)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
     updated = users.get_user(username)
+    changed = [
+        name
+        for name in ("password", "is_admin", "disabled", "quota_mb")
+        if name in payload.model_fields_set
+    ]
+    logger.info("administrator changed %s: %s", username, ", ".join(changed) or "nothing")
     return {"ok": True, "user": updated.as_dict() if updated else None}
 
 
@@ -1023,7 +1231,28 @@ def admin_delete_user(username: str, admin: users.User = Depends(require_admin))
         raise _http_error(exc) from exc
     _active_owners.pop(username.strip().lower(), None)
     _tree_cache.pop(username.strip().lower(), None)
+    logger.info("administrator deleted account %s (files in %s)", username, trash)
     return {"ok": True, "trash": trash}
+
+
+@admin_api.get("/settings")
+def admin_get_settings():
+    return settings.load()
+
+
+@admin_api.patch("/settings")
+def admin_update_settings(payload: SettingsPayload):
+    changes: dict[str, int] = {}
+    if payload.trash_retention_days is not None:
+        days = payload.trash_retention_days
+        if not 0 <= days <= settings.MAX_TRASH_RETENTION_DAYS:
+            raise HTTPException(
+                status_code=400,
+                detail="Keep deleted notes for 0 to "
+                f"{settings.MAX_TRASH_RETENTION_DAYS} days (0 keeps them forever)",
+            )
+        changes["trash_retention_days"] = days
+    return settings.update(**changes)
 
 
 api = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
@@ -1046,6 +1275,16 @@ class FolderPayload(BaseModel):
 class RenamePayload(BaseModel):
     old_path: str = ""
     new_path: str = ""
+
+
+class TrashRestorePayload(BaseModel):
+    stamp: str = ""
+    path: str = ""
+
+
+class SettingsPayload(BaseModel):
+    # None means "leave it alone"; the range check lives in the route so a bad value is a 400.
+    trash_retention_days: int | None = None
 
 
 @api.get("/tree")
@@ -1159,11 +1398,54 @@ def api_delete_note(
 ):
     root = file_ops.user_root(user.username)
     try:
-        removed = file_ops.delete_path(root, path)
+        moved = file_ops.delete_path(root, path)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
-    database.delete_note_index(user.username, removed)
-    return {"ok": True, "path": removed}
+    database.delete_note_index(user.username, moved["path"])
+    logger.info("moved to trash: %s/%s (stamp %s)", user.username, moved["path"], moved["stamp"])
+    # The stamp is what the snackbar needs to offer "Undo".
+    return {"ok": True, "path": moved["path"], "trash": moved["stamp"]}
+
+
+@api.get("/trash")
+def api_trash(user: users.User = Depends(require_user)):
+    return {
+        "entries": file_ops.list_trash(file_ops.user_root(user.username)),
+        "retention_days": settings.load()["trash_retention_days"],
+    }
+
+
+@api.post("/trash/restore")
+def api_trash_restore(payload: TrashRestorePayload, user: users.User = Depends(require_user)):
+    try:
+        restored = file_ops.restore_from_trash(
+            file_ops.user_root(user.username), payload.stamp, payload.path
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _http_error(exc) from exc
+    # The note is back on disk; one scan is cheaper than tracking every parent folder.
+    database.sync_all_from_disk(user.username)
+    logger.info("restored %s/%s", user.username, restored)
+    return {"ok": True, "path": restored}
+
+
+@api.delete("/trash")
+def api_trash_delete(
+    stamp: str = Query(default="", max_length=32),
+    path: str = Query(default="", max_length=1024),
+    user: users.User = Depends(require_user),
+):
+    root = file_ops.user_root(user.username)
+    try:
+        if stamp:
+            file_ops.delete_trash_entry(root, stamp, path or None)
+            logger.info("deleted from trash: %s/%s (stamp %s)", user.username, path, stamp)
+            return {"ok": True, "emptied": 0}
+        emptied = file_ops.empty_trash(root)
+        logger.info("emptied trash: %s (%s folders)", user.username, emptied)
+        return {"ok": True, "emptied": emptied}
+    except Exception as exc:  # noqa: BLE001
+        raise _http_error(exc) from exc
 
 
 @api.post("/folder")
@@ -1198,6 +1480,13 @@ async def api_upload(file: UploadFile = File(...), user: users.User = Depends(re
     root = file_ops.user_uploads(user.username)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     target = root / name
+    quota = _upload_quota_bytes(user)
+    used = file_ops.uploads_bytes(user.username) if quota else 0
+    if quota and used >= quota:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Upload quota reached ({quota // (1024 * 1024)} MB per account)",
+        )
     total = 0
     try:
         async with await open_file(target, "wb") as handle:
@@ -1205,6 +1494,11 @@ async def api_upload(file: UploadFile = File(...), user: users.User = Depends(re
                 total += len(chunk)
                 if total > MAX_UPLOAD_BYTES:
                     raise HTTPException(status_code=413, detail="Image exceeds the 20 MB limit")
+                if quota and used + total > quota:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Upload quota reached ({quota // (1024 * 1024)} MB per account)",
+                    )
                 await handle.write(chunk)
     except BaseException:
         target.unlink(missing_ok=True)
@@ -1217,17 +1511,28 @@ async def api_upload(file: UploadFile = File(...), user: users.User = Depends(re
 
 @api.get("/search")
 def api_search(
-    q: str = Query(default="", max_length=200), user: users.User = Depends(require_user)
+    q: str = Query(default="", max_length=200),
+    offset: int = Query(default=0, ge=0, le=100000),
+    user: users.User = Depends(require_user),
 ):
-    return {"query": q, "results": database.search_notes(user.username, q)}
+    page = database.search_notes(user.username, q, offset=offset)
+    return {"query": q, "results": page["results"], "has_more": page["has_more"]}
 
 
 @api.post("/resync")
 def api_resync(user: users.User = Depends(require_user)):
+    started = time.perf_counter()
     try:
         stats = database.sync_all_from_disk(user.username)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
+    logger.info(
+        "index rebuilt for %s: updated=%s removed=%s in %.2fs",
+        user.username,
+        stats.get("updated"),
+        stats.get("removed"),
+        time.perf_counter() - started,
+    )
     return {"ok": True, **stats}
 
 

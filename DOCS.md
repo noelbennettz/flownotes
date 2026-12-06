@@ -111,16 +111,39 @@ gone: a hidden `.welcome-seeded` marker in the account's folder records that it 
 data/
 ├── notes/<account>/…          # plain Markdown; folders are the tree
 ├── notes/<account>/.welcome-seeded  # marker: the seed note was already offered
+├── notes/<account>/.trash/<stamp>/…  # deleted notes, newest stamp first
 ├── uploads/<account>/…        # pasted or uploaded images
+├── settings.json              # server settings (trash retention), mode 0600
+├── accounts-backup.json       # written before a schema bump, mode 0600
 ├── index.db                   # users, notes_fts, notes_state
 ├── .session-secret            # cookie signing key, mode 0600
+├── .lock                      # single-process guard (flock)
 └── trash/<account>-<stamp>/   # notes/uploads moved here when an account is deleted
 ```
 
-Notes and image folders are created with mode `0700`. `index.db` (which stores note text) and
-`.session-secret` are `0600`, so other local users cannot read them either. Backups can be as
-simple as copying `data/` while the service is stopped, or `rsync` of `data/notes/` at any time —
-the `.md` files are always complete because writes go through a temporary file and `os.replace`.
+Notes and image folders are created with mode `0700`. `index.db` (which stores note text),
+`settings.json` and `.session-secret` are `0600`, so other local users cannot read them either.
+Backups can be as simple as copying `data/` while the service is stopped, or `rsync` of
+`data/notes/` at any time — the `.md` files are always complete because writes go through a
+temporary file and `os.replace`.
+
+## Deleting and the trash
+
+- Deleting a note or a folder moves it into `data/notes/<account>/.trash/<stamp>/` with a
+  same-filesystem rename: instant, no extra disk, and `.trash` is a dot directory, so the tree,
+  the search index and the ZIP export ignore it by construction.
+- `GET /api/trash` lists what is in there, `POST /api/trash/restore` puts one note back (a name
+  that has been taken again comes back as `name-2.md`), and `DELETE /api/trash` deletes one entry
+  or empties the whole trash for good. The UI exposes the same three actions from the trash
+  button in the sidebar footer, and a delete in the tree offers *Undo* in the snackbar.
+- Retention lives in `settings.json` (`trash_retention_days`): 7 by default, 0 means keep
+  forever, the administrator sets it on the Settings page (1–365). A background sweep runs at
+  startup and then hourly and removes whole stamp folders whose deletion date is past the
+  retention period. `python -m app.cli prune-trash [--days N] [--dry-run]` does the same on
+  demand, for every account.
+- Trash folders are named by deletion time (`YYYYMMDD-HHMMSS`), so the age is stable even when
+  files inside are added or removed.
+
 
 ## How the index works
 
@@ -144,7 +167,7 @@ the `.md` files are always complete because writes go through a temporary file a
 
 - Tiptap 2 with `tiptap-markdown`; content is stored as Markdown, not HTML. Headings 1–6,
   bullet/ordered/task lists, code blocks, tables, blockquotes, horizontal rules, bold, italic,
-  strikethrough, inline code and images round-trip. A single newline stays a newline instead of
+  strikethrough, inline code, links and images round-trip. A single newline stays a newline instead of
   being folded into a paragraph the first time the note is edited (`breaks: true`, and the
   serialiser's line-continuation backslash is removed again outside fenced code), so saving
   does not silently reflow a hand-written file.
@@ -161,10 +184,24 @@ the `.md` files are always complete because writes go through a temporary file a
 - Input rules convert `# `, `- `, `1. `, `> `, `---` and a fence (` ``` ` + space) as you type.
   `/` opens the command menu (arrows, Enter, Esc also work); `/image` opens a file picker and
   uploads the picture.
+- Links are a mark of their own, so `[text](url)` and `<url>` survive a save unchanged and a
+  bare URL stays plain text (nothing is linked automatically). Three ways to make one:
+  `/link`, `Ctrl/Cmd+Shift+K`, or selecting words and pasting a URL or a note path over them.
+  A link whose destination is a `.md` file in the same account opens that note in the app
+  (relative to the open note, `/` from the account root), so notes can link to each other;
+  `http(s):`/`mailto:` open in a new tab; `javascript:`, `data:` and protocol-relative
+  destinations are dropped. Reference-style links (`[a][1]` plus a definition) are rewritten as
+  inline links on the first save, which is a canonicalisation, not a loss.
+- Footnotes are not supported: markdown-it resolves the definition away, so a `[^1]` reference
+  is written back as `\[^1\]` (escaped literal text). Everything else in a note is left alone —
+  in particular `<`, `>`, `&` and `[` in ordinary text are not rewritten.
 - Pasting an image uploads it to `data/uploads/<account>/` and inserts
   `![](/uploads/<account>/<file>)`.
 - Autosave runs 600 ms after the last keystroke; switching notes flushes first, and
-  `pagehide`/`visibilitychange` send the pending content with `keepalive`.
+  `pagehide`/`visibilitychange` send the pending content with `keepalive`. If a save cannot land
+  (offline, a 500, a tab closed mid-request), the text is also kept in `localStorage` under
+  `flownotes:draft:<path>:<account>`; opening that note again offers it back, and the copy is
+  dropped as soon as the server holds the same text. It never leaves the browser.
 - The contenteditable carries `dir="auto"` and `unicode-bidi: plaintext`, so an English note
   stays left-to-right even when the interface is Arabic, and an Arabic note is right-to-left.
 
@@ -195,6 +232,8 @@ actions are always visible and rows grow to 44 px, whatever the window width.
 
 All `/api/*` routes except `/api/login`, `/api/logout` and `/api/setup*` require the session
 cookie. Payloads are JSON; errors are `{"detail": "…"}` with a matching status code.
+`docs/openapi.json` is generated from the app by `scripts/dump-openapi.py` (the CI job fails
+when it is stale); the interactive docs stay disabled at runtime.
 
 | Method | Path | Body / query | Notes |
 | --- | --- | --- | --- |
@@ -208,19 +247,24 @@ cookie. Payloads are JSON; errors are `{"detail": "…"}` with a matching status
 | GET | `/api/tree` | — | Nested `{name, path, type, children}`; `ETag`, answers `304` while the tree is unchanged |
 | GET | `/api/note` | `?path=` | `{path, content, version}` |
 | GET | `/api/note/meta` | `?path=` | `{path, version, mtime, size}`; no body |
-| POST | `/api/note` | `{path, content}` | Creates; `409` if it exists |
-| PUT | `/api/note` | `{path, content, base_version?, base_content?}` | Updates; merges when `base_version` is stale, `409` without `base_content`, `404` if missing |
-| DELETE | `/api/note` | `?path=` | File or folder (recursive) |
+| POST | `/api/note` | `{path, content}` | Creates; `409` if it exists; `413` above 8 MB |
+| PUT | `/api/note` | `{path, content, base_version?, base_content?}` | Updates; merges when `base_version` is stale, `409` without `base_content`, `404` if missing; `413` above 8 MB |
+| DELETE | `/api/note` | `?path=` | File or folder (recursive); moves it to the trash and returns the stamp |
+| GET | `/api/trash` | — | `{entries: [{stamp, path, deleted_at, size}], retention_days}` |
+| POST | `/api/trash/restore` | `{stamp, path}` | Puts one note back; a taken name becomes `name-2.md` |
+| DELETE | `/api/trash` | `?stamp=&path=` | One entry, or the whole trash when both are omitted |
 | POST | `/api/folder` | `{path}` | Creates nested folders |
 | POST | `/api/rename` | `{old_path, new_path}` | Rename and/or move; `409` on collision |
 | POST | `/api/upload` | multipart `file` | PNG/JPEG/GIF/WebP/AVIF, 20 MB; `{url, filename}` |
 | GET | `/api/search` | `?q=` | Up to 20 `{path, title, snippet}` |
 | POST | `/api/resync` | — | `{updated, removed}` |
 | GET | `/api/export` | — | ZIP of the account's notes (images are not included) |
-| GET | `/api/admin/users` | — | Administrators only |
+| GET | `/api/admin/users` | — | Administrators only; each row carries `quota_mb`, `usage_bytes` and `effective_quota_mb` |
 | POST | `/api/admin/users` | `{username, password, is_admin}` | Administrators only |
-| PATCH | `/api/admin/users/{name}` | `{password?, is_admin?, disabled?}` | Administrators only |
+| PATCH | `/api/admin/users/{name}` | `{password?, is_admin?, disabled?, quota_mb?}` | Administrators only; `quota_mb` is MB, 0 = unlimited, `null` = inherit the environment default |
 | DELETE | `/api/admin/users/{name}` | — | Moves the account's files to `data/trash/` |
+| GET | `/api/admin/settings` | — | `{trash_retention_days}`; administrators only |
+| PATCH | `/api/admin/settings` | `{trash_retention_days}` | 0–365; `400` outside that range. 0 keeps deleted notes forever |
 
 Uploads are served from `/uploads/<account>/<file>` and require a session; only the owner or an
 administrator may read them. Legacy `/uploads/<file>` links (from the single-user layout) have no
@@ -265,6 +309,18 @@ cookie for the account stops working, including the one in the current browser.
 
 ## Operations
 
+### Health and logs
+
+`GET /healthz` answers `{"ok": true}` when the index answers and the notes root is writable, and
+`503` with the reason when either is not; the compose healthchecks call it. The app logs to
+stderr (`FLOWNOTES_LOG_LEVEL`, default `INFO`): failed and throttled sign-ins, account changes,
+password changes, note deletions and restores, and index rebuilds with their duration. Note
+contents and passwords never reach the log.
+
+One process only: Flow Notes keeps its login throttle, tree cache and sync loop in memory, so
+it takes an `flock` on `data/.lock` at startup and a second process exits with an explanation
+instead of corrupting that state. `FLOWNOTES_ALLOW_MULTI=1` disables the guard for development.
+
 ### Reset a password
 
 ```bash
@@ -275,6 +331,41 @@ docker compose exec -it flownotes python -m app.cli passwd admin
 The CLI writes `data/index.db` directly; the change takes effect immediately (no restart) and
 invalidates that account's sessions. `create <account>` works only while there are no accounts.
 
+### Empty the trash on demand
+
+The hourly sweep uses the retention setting, but an administrator can run it now:
+
+```bash
+docker compose exec -it flownotes python -m app.cli prune-trash --dry-run
+docker compose exec -it flownotes python -m app.cli prune-trash
+docker compose exec -it flownotes python -m app.cli prune-trash --days 0   # keep everything
+```
+
+### Reclaim unreferenced uploads
+
+Deleting a note does not delete its images: another note may still show them. What piles up is
+the image whose last referencing note was deleted. `gc-uploads` lists those and, with `--apply`,
+removes them:
+
+```bash
+docker compose exec -it flownotes python -m app.cli gc-uploads
+docker compose exec -it flownotes python -m app.cli gc-uploads --apply
+```
+
+Set `FLOWNOTES_UPLOAD_QUOTA_MB` to cap every account's upload directory (0, the default, is
+unlimited); an upload that would cross the cap is answered with `413` and leaves nothing behind.
+An administrator can override it per account in **Settings → Users**: the storage button on a row
+shows that account's usage against its limit and sets the limit, or from the CLI:
+
+```bash
+docker compose exec -it flownotes python -m app.cli quota alice 500   # 500 MB
+docker compose exec -it flownotes python -m app.cli quota alice 0     # unlimited
+docker compose exec -it flownotes python -m app.cli quota alice default  # inherit the env default
+```
+
+The limit covers uploads, not notes: a save is never refused for quota reasons, because losing a
+keystroke to a full disk is worse than a full disk.
+
 ### Upgrade
 
 ```bash
@@ -282,8 +373,11 @@ docker compose pull        # with docker-compose.ghcr.yml, or:
 docker compose up -d --build
 ```
 
-The index migrates itself; accounts and notes live in `./data` and are untouched. Back up
-`data/` first if the release notes mention a schema change.
+Notes and uploads are untouched. The index is versioned (`PRAGMA user_version`): when a release
+changes its schema, the lifespan writes `data/accounts-backup.json` (mode 0600, accounts and
+password hashes) before stamping the new version, then rebuilds the derived tables from disk.
+Back up `data/` anyway if the release notes mention a schema change — the backup file is a
+safety net for the accounts, not a replacement for a backup of the notes.
 
 Static assets answer `Cache-Control: no-cache` with an ETag, so an open tab picks up a new
 `app.css` or bundle on the next reload instead of running the previous one from its cache.
@@ -341,7 +435,12 @@ remove.
   blob:`, `style-src`/`script-src 'self' 'unsafe-inline'` for the inline theme script and styles,
   plus `object-src 'none'`, `base-uri 'none'`, `form-action 'self'` and `frame-ancestors 'none'`.
   No external origin is allowed to load anything.
-- Uploads: MIME allow-list (no SVG, because scripts), server-generated names, 20 MB cap.
+- Uploads: MIME allow-list (no SVG, because scripts), server-generated names, 20 MB cap, and an
+  optional per-account cap (`FLOWNOTES_UPLOAD_QUOTA_MB`, 0 means unlimited).
+- Note bodies: `POST`/`PUT /api/note` carry at most 8 MB. The limit is enforced before FastAPI
+  reads the body, and it also covers a chunked request that declares no `Content-Length`, so a
+  signed-in client cannot push an arbitrarily large body into the process. Over the limit the
+  answer is `413`; the file on disk is untouched.
 - The setup wizard creates the first administrator without authentication, which is why
   `FLOWNOTES_SETUP_TOKEN` exists. Set it before exposing the port.
 

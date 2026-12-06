@@ -7,6 +7,7 @@ import {
   apiJson,
   applyTheme,
   applyTone,
+  askLink,
   askText,
   confirmAction,
   showMenu,
@@ -19,6 +20,7 @@ import {
 import { LOCALES, getLocale, initI18n, localeInfo, setLocale, t } from "./i18n.js";
 
 const SAVE_DELAY = 600;
+const DRAFT_DELAY = 400;
 const SEARCH_DELAY = 150;
 const MOBILE_QUERY = "(max-width: 900px)";
 
@@ -64,6 +66,12 @@ const els = {
   searchResults: document.getElementById("search-results"),
   settingsLink: document.getElementById("btn-settings"),
   settingsBack: document.getElementById("btn-settings-back"),
+  trashButton: document.getElementById("btn-trash"),
+  trashDialog: document.getElementById("trash-dialog"),
+  trashHint: document.getElementById("trash-hint"),
+  trashList: document.getElementById("trash-list"),
+  trashEmpty: document.getElementById("trash-empty"),
+  trashClose: document.getElementById("trash-close"),
 };
 
 const state = {
@@ -77,9 +85,12 @@ const state = {
   dirty: false,
   saveTimer: null,
   searchTimer: null,
+  draftTimer: null,
   searchResults: [],
   searchIndex: -1,
   searchAbort: null,
+  searchQuery: "",
+  searchHasMore: false,
   pendingMarkdown: null,
   // Text sent by the hidden-tab keepalive flush; its response is unreadable, so the outcome
   // is confirmed by comparing the stored note when the tab becomes visible again.
@@ -99,6 +110,62 @@ applyTone(storedTone());
 
 function scopedKey(name) {
   return `flownotes:${name}:${state.username || "anon"}`;
+}
+
+/* ---------- Unsaved drafts ---------- */
+
+// A draft is the text this browser had in a note when the tab went away before the 600 ms
+// autosave could land (offline, a failed save, a reload). It never leaves the device, it is
+// cleared as soon as the server has the same text, and it is capped so a huge note cannot fill
+// the storage quota and break the rest of the UI.
+const DRAFT_MAX_CHARS = 512 * 1024;
+
+function draftKey(path) {
+  return scopedKey(`draft:${path}`);
+}
+
+function saveDraft(path, content) {
+  if (!path || typeof content !== "string" || content.length > DRAFT_MAX_CHARS) return;
+  try {
+    localStorage.setItem(draftKey(path), JSON.stringify({ content, at: Date.now() }));
+  } catch {
+    // Storage full or blocked: autosave is still the primary path.
+  }
+}
+
+function readDraft(path) {
+  try {
+    const raw = localStorage.getItem(draftKey(path));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.content === "string" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearDraft(path) {
+  try {
+    localStorage.removeItem(draftKey(path));
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Deleting a folder must not leave drafts of its notes behind. */
+function clearDraftTree(path) {
+  const prefix = `flownotes:draft:${path}/`;
+  const suffix = `:${state.username || "anon"}`;
+  try {
+    const stale = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key && key.startsWith(prefix) && key.endsWith(suffix)) stale.push(key);
+    }
+    stale.forEach((key) => localStorage.removeItem(key));
+  } catch {
+    /* ignore */
+  }
 }
 
 function readJson(key, fallback) {
@@ -176,6 +243,34 @@ function applyDocumentTitle() {
  */
 let editor = null;
 
+/**
+ * A `.md` link opens as a note when it names one in this account; everything else is a web
+ * link. A relative href is resolved against the open note's folder, a leading `/` from the
+ * account root, so a note that links to its sibling keeps working when the folder is moved.
+ */
+function resolveNoteLink(href) {
+  const clean = href.split("#")[0].split("?")[0];
+  if (!clean || !clean.toLowerCase().endsWith(".md")) return null;
+  let decoded = clean;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch {
+    return null;
+  }
+  const parts = decoded.startsWith("/")
+    ? []
+    : state.currentPath
+      ? state.currentPath.split("/").slice(0, -1)
+      : [];
+  for (const segment of decoded.replace(/^\/+/, "").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") parts.pop();
+    else parts.push(segment);
+  }
+  const path = parts.join("/");
+  return state.treeIndex.get(path)?.type === "file" ? path : null;
+}
+
 async function ensureEditor() {
   if (editor) return editor;
   const { createEditor } = await import("./editor.js");
@@ -185,12 +280,30 @@ async function ensureEditor() {
       state.pendingMarkdown = markdown;
       state.dirty = true;
       setStatus("dirty");
+      scheduleDraft();
       scheduleSave();
     },
-    onUpload: (phase) => {
+    onUpload: (phase, message) => {
       if (phase === "start") setStatus("saving", t("status.saving"));
       else if (phase === "done") setStatus(state.dirty ? "dirty" : "saved");
-      else setStatus("error", t("toast.imageUploadFailed"));
+      else {
+        // Show the server's reason (quota, size, format) instead of a generic failure.
+        setStatus("error", message || t("toast.imageUploadFailed"));
+        showSnackbar(message || t("toast.imageUploadFailed"));
+      }
+    },
+    onRequestLink: ({ text }) => askLink({ text }),
+    onLinkClick: (href) => {
+      const target = resolveNoteLink(href);
+      if (target) {
+        void openNote(target);
+        return true;
+      }
+      if (/^(?:https?:|mailto:)/i.test(href)) {
+        window.open(href, "_blank", "noopener,noreferrer");
+        return true;
+      }
+      return false;
     },
   });
   editor.setPlaceholder(t("editor.placeholder"));
@@ -200,8 +313,20 @@ async function ensureEditor() {
 function scheduleSave() {
   window.clearTimeout(state.saveTimer);
   state.saveTimer = window.setTimeout(() => {
+    // The local copy goes first: if the request fails or the tab dies mid-save, the text is
+    // still here when the note is opened again.
+    saveDraft(state.currentPath, state.pendingMarkdown);
     void flushSave();
   }, SAVE_DELAY);
+}
+
+/** Keep the local copy a little fresher than the save timer, without writing on every key. */
+function scheduleDraft() {
+  window.clearTimeout(state.draftTimer);
+  state.draftTimer = window.setTimeout(() => {
+    state.draftTimer = null;
+    saveDraft(state.currentPath, state.pendingMarkdown);
+  }, DRAFT_DELAY);
 }
 
 // Only one save may be in flight: a second request quoting the same base would race the first
@@ -280,6 +405,7 @@ function applySaveResult(path, sent, data) {
     state.baseMarkdown = sent;
     // A keepalive write for the original path must not be confirmed against this copy later.
     state.pendingWrite = null;
+    clearDraft(path);
     localStorage.setItem(scopedKey("last-note"), state.currentPath);
     syncUrlToNote(state.currentPath);
     expandAncestors(state.currentPath);
@@ -323,6 +449,8 @@ function applySaveResult(path, sent, data) {
   state.pendingMarkdown = mergedText;
   state.dirty = false;
   setStatus("saved");
+  // The server has this text now, so the local copy has nothing left to protect.
+  clearDraft(state.currentPath);
   if (mergedText !== sent && editor) {
     editor.setMarkdown(mergedText, { restoreSelection: true });
   }
@@ -423,6 +551,7 @@ function flushOnLeave() {
   // stay dirty: syncOpenNote() confirms the write when the tab is shown again. Marking the
   // note clean here would also lose the text if the keepalive request never arrived.
   state.pendingWrite = { path, content };
+  saveDraft(path, content);
   window.clearTimeout(state.saveTimer);
   state.saveTimer = null;
   try {
@@ -637,6 +766,41 @@ function resetEditorView() {
   syncUrlToNote(null);
 }
 
+/**
+ * Offer the text this browser never managed to save.
+ *
+ * A draft that matches what the server holds is simply dropped; a different one is the last
+ * chance to keep work that a failed save or a closed tab would have lost. Restoring marks the
+ * note dirty so the autosave writes it back.
+ */
+async function maybeRestoreDraft(path) {
+  const draft = readDraft(path);
+  if (!draft) return;
+  const current = typeof state.baseMarkdown === "string" ? state.baseMarkdown : "";
+  if (draft.content === current) {
+    clearDraft(path);
+    return;
+  }
+  const restore = await confirmAction({
+    title: t("draft.title"),
+    body: t("draft.body", { path }),
+    confirmLabel: t("draft.restore"),
+    cancelLabel: t("draft.discard"),
+  });
+  if (state.currentPath !== path) return;
+  if (!restore) {
+    clearDraft(path);
+    return;
+  }
+  const view = await ensureEditor();
+  state.pendingMarkdown = draft.content;
+  state.baseMarkdown = current;
+  state.dirty = true;
+  view.setMarkdown(draft.content);
+  setStatus("dirty");
+  scheduleSave();
+}
+
 async function openNote(path) {
   if (path === state.currentPath) {
     // Tapping the already-open note should still close the drawer on mobile.
@@ -669,6 +833,7 @@ async function openNote(path) {
     syncUrlToNote(path);
     if (isMobile()) setDrawer(true);
     view.focus();
+    await maybeRestoreDraft(path);
   } catch (error) {
     // A stale "last note" (renamed or deleted elsewhere) must not stick around.
     if (localStorage.getItem(scopedKey("last-note")) === path) {
@@ -916,7 +1081,9 @@ async function deleteEntry(row) {
       showSnackbar(t("toast.saveBlocked"));
       return;
     }
-    await apiFetch(`/api/note?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+    const removed = await apiJson(`/api/note?path=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    });
     const removingCurrent =
       state.currentPath === path ||
       (isFolder && state.currentPath && state.currentPath.startsWith(`${path}/`));
@@ -928,7 +1095,137 @@ async function deleteEntry(row) {
     state.expanded.delete(path);
     persistExpanded();
     await refreshTree();
-    showSnackbar(t("toast.deleted"));
+    clearDraft(path);
+    if (isFolder) clearDraftTree(path);
+    // One click takes it back out of the trash; the dialog is for the mistakes found later.
+    showSnackbar(t("toast.movedToTrash"), {
+      actionLabel: t("common.undo"),
+      onAction: () => {
+        void restoreTrashEntry({ stamp: removed.trash, path: removed.path });
+      },
+    });
+  } catch (error) {
+    showSnackbar(error.message);
+  }
+}
+
+/* ---------- Recently deleted ---------- */
+
+function formatSize(bytes) {
+  if (!bytes) return "0 KB";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderTrash(entries, retentionDays) {
+  els.trashList.textContent = "";
+  els.trashHint.textContent =
+    retentionDays > 0 ? t("trash.hintDays", { days: retentionDays }) : t("trash.hintForever");
+  els.trashEmpty.disabled = entries.length === 0;
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "dialog__hint";
+    empty.textContent = t("trash.emptyHint");
+    els.trashList.append(empty);
+    return;
+  }
+  entries.forEach((entry) => {
+    const row = document.createElement("div");
+    row.className = "user-row";
+
+    const text = document.createElement("div");
+    text.className = "user-row__text";
+    const name = document.createElement("div");
+    name.className = "user-row__name";
+    name.textContent = entry.path;
+    const meta = document.createElement("div");
+    meta.className = "user-row__meta";
+    const when = new Date(entry.deleted_at * 1000).toLocaleString(getLocale());
+    meta.textContent = `${formatSize(entry.size)} · ${when}`;
+    text.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "user-row__actions";
+    const restore = document.createElement("button");
+    restore.type = "button";
+    restore.className = "m3-btn m3-btn--text";
+    restore.textContent = t("trash.restore");
+    restore.addEventListener("click", () => void restoreTrashEntry(entry));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "m3-btn m3-btn--text";
+    remove.textContent = t("trash.delete");
+    remove.addEventListener("click", () => void deleteTrashEntry(entry));
+    actions.append(restore, remove);
+
+    row.append(text, actions);
+    els.trashList.append(row);
+  });
+}
+
+async function loadTrash() {
+  try {
+    const data = await apiJson("/api/trash");
+    renderTrash(data.entries || [], data.retention_days || 0);
+  } catch (error) {
+    els.trashHint.textContent = error.message;
+  }
+}
+
+function openTrash() {
+  els.trashDialog.hidden = false;
+  els.trashHint.textContent = t("trash.loading");
+  els.trashList.textContent = "";
+  els.trashEmpty.disabled = true;
+  void loadTrash();
+}
+
+async function restoreTrashEntry(entry) {
+  try {
+    const data = await apiJson("/api/trash/restore", {
+      method: "POST",
+      body: { stamp: entry.stamp, path: entry.path },
+    });
+    await refreshTree();
+    showSnackbar(t("trash.restored", { path: data.path }));
+    if (!els.trashDialog.hidden) await loadTrash();
+  } catch (error) {
+    showSnackbar(error.message);
+  }
+}
+
+async function deleteTrashEntry(entry) {
+  const ok = await confirmAction({
+    title: t("trash.deleteTitle"),
+    body: t("trash.deleteBody", { path: entry.path }),
+    confirmLabel: t("trash.delete"),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await apiFetch(
+      `/api/trash?stamp=${encodeURIComponent(entry.stamp)}&path=${encodeURIComponent(entry.path)}`,
+      { method: "DELETE" },
+    );
+    await loadTrash();
+  } catch (error) {
+    showSnackbar(error.message);
+  }
+}
+
+async function emptyTrash() {
+  const ok = await confirmAction({
+    title: t("trash.emptyTitle"),
+    body: t("trash.emptyBody"),
+    confirmLabel: t("trash.empty"),
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await apiFetch("/api/trash", { method: "DELETE" });
+    showSnackbar(t("trash.emptied"));
+    await loadTrash();
   } catch (error) {
     showSnackbar(error.message);
   }
@@ -992,12 +1289,22 @@ function renderSearchResults(query) {
     button.append(title, path, snippet);
     els.searchResults.append(button);
   });
+  if (state.searchHasMore) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.id = "search-more";
+    more.className = "m3-btn m3-btn--text search-more";
+    more.textContent = t("search.more");
+    more.addEventListener("click", () => void runSearch(state.searchQuery, { append: true }));
+    els.searchResults.append(more);
+  }
 }
 
-async function runSearch(query) {
+async function runSearch(query, { append = false } = {}) {
   if (!query.trim()) {
     state.searchResults = [];
     state.searchIndex = -1;
+    state.searchHasMore = false;
     renderSearchHint(t("search.hint"));
     return;
   }
@@ -1006,13 +1313,19 @@ async function runSearch(query) {
   state.searchAbort?.abort();
   const controller = new AbortController();
   state.searchAbort = controller;
+  const offset = append ? state.searchResults.length : 0;
   try {
-    const data = await apiJson(`/api/search?q=${encodeURIComponent(query)}`, {
+    const data = await apiJson(`/api/search?q=${encodeURIComponent(query)}&offset=${offset}`, {
       signal: controller.signal,
     });
     if (controller.signal.aborted) return;
-    state.searchResults = Array.isArray(data.results) ? data.results : [];
-    state.searchIndex = state.searchResults.length > 0 ? 0 : -1;
+    const page = Array.isArray(data.results) ? data.results : [];
+    state.searchQuery = query;
+    state.searchResults = append ? state.searchResults.concat(page) : page;
+    state.searchHasMore = Boolean(data.has_more);
+    if (!append || state.searchIndex < 0) {
+      state.searchIndex = state.searchResults.length > 0 ? 0 : -1;
+    }
     renderSearchResults(query);
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -1041,6 +1354,8 @@ function openSearch() {
   els.searchInput.value = "";
   state.searchResults = [];
   state.searchIndex = -1;
+  state.searchQuery = "";
+  state.searchHasMore = false;
   renderSearchHint(t("search.hint"));
   els.searchInput.focus();
 }
@@ -1326,6 +1641,18 @@ function closeSettings() {
   history.replaceState({ view: "notes" }, "", noteUrl(state.currentPath));
   void showView();
 }
+
+els.trashButton.addEventListener("click", openTrash);
+els.trashClose.addEventListener("click", () => {
+  els.trashDialog.hidden = true;
+});
+els.trashEmpty.addEventListener("click", () => void emptyTrash());
+els.trashDialog.addEventListener("mousedown", (event) => {
+  if (event.target === els.trashDialog) els.trashDialog.hidden = true;
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !els.trashDialog.hidden) els.trashDialog.hidden = true;
+});
 
 els.settingsLink.addEventListener("click", (event) => {
   // Middle-click and modifier-clicks keep the plain link behaviour (new tab, new window).
