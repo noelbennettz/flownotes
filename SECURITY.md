@@ -7,10 +7,9 @@ are welcome.
 
 ## Supported versions
 
-Only the current `master` branch is supported. It is published as
-`ghcr.io/noelbennettz/flownotes:latest` (also tagged `master` and `sha-<commit>`).
-Older images and forks get fixes only if the report also reproduces on the current
-`master`.
+Only the default branch is supported, and only the image published from it receives fixes. Older
+images and forks are looked at, but a fix lands only if the report also reproduces on the current
+branch.
 
 ## Reporting a vulnerability
 

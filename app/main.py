@@ -560,8 +560,8 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-# The editor bundle alone is 574 kB and app.css/app.js/i18n.js add another 150 kB; the page
-# shell and the JSON API are text as well. Level 6 is the usual speed/ratio knee.
+# The editor bundle alone is 743 kB and the shell (app.css, the scripts, the HTML) adds about
+# 254 kB; the JSON API is text as well. Level 6 is the usual speed/ratio knee.
 app.add_middleware(TextGZipMiddleware, minimum_size=500, compresslevel=6)
 app.add_middleware(BodyLimitMiddleware)
 # Added last, so it is the outermost layer: every response, compressed or not, carries these.

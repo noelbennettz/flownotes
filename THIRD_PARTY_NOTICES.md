@@ -16,8 +16,8 @@ Summary of what the container image and the browser bundle carry:
 
 ## Python packages installed in the image
 
-Versions come from `requirements.txt` and its resolved dependencies; the table reflects the
-image built from the current `master`.
+Versions come from `requirements.txt` and its resolved dependencies; the table reflects the image
+built from the default branch.
 
 | Package | Version | Licence |
 | --- | --- | --- |
