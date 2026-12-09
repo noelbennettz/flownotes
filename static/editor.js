@@ -527,6 +527,8 @@ const SLASH_ITEMS = [
 
 const MENU_WIDTH = 216;
 const MENU_MARGIN = 12;
+// Matches .slash-menu padding in app.css; the list scrolls inside that padding box.
+const MENU_PADDING = 8;
 
 /**
  * Markdown out of the editor.
@@ -651,6 +653,23 @@ export function createEditor({
     menu.style.top = `${top}px`;
   };
 
+  /**
+   * Rebuilding the menu resets its scroll position, so a keyboard selection past the visible
+   * rows would move out of sight in a list taller than .slash-menu's max-height. Keep the
+   * active row inside the scroll box, moving the list rather than the page.
+   */
+  const revealActiveItem = () => {
+    const active = menu.querySelector(".slash-menu__item.is-active");
+    if (!active) return;
+    const box = menu.getBoundingClientRect();
+    const item = active.getBoundingClientRect();
+    if (item.top < box.top + MENU_PADDING) {
+      menu.scrollTop -= box.top + MENU_PADDING - item.top;
+    } else if (item.bottom > box.bottom - MENU_PADDING) {
+      menu.scrollTop += item.bottom - (box.bottom - MENU_PADDING);
+    }
+  };
+
   const renderMenu = () => {
     if (!slash) return;
     menu.innerHTML = slash.items
@@ -665,6 +684,7 @@ export function createEditor({
       .join("");
     menu.hidden = false;
     positionMenu(slash.from);
+    revealActiveItem();
   };
 
   const syncSlashMenu = () => {
