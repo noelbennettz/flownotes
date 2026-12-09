@@ -111,16 +111,26 @@ MAX_THROTTLE_KEYS = 2048  # rotating account names must not grow the map without
 _failed_logins: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 
 # Accounts that made a request recently. The background sync only walks those folders, so an
-# idle account does not cost a full tree walk every couple of seconds.
+# idle account does not cost a full tree walk every couple of seconds. A 5000-note account
+# costs ~50 ms a walk, so scanning every open tab forever meant a few percent of a core with
+# nobody typing; a minute of quiet is long enough that the tab is being read, not used, and
+# the search path syncs on demand after that (see api_search).
 SYNC_INTERVAL = 2.0
-SYNC_ACTIVE_WINDOW = 300.0
+SYNC_ACTIVE_WINDOW = 60.0
 _active_owners: dict[str, float] = {}
 
 # Serialised trees, keyed by account: (directory stamp, body, ETag). A request that presents a
 # matching ETag gets a 304 and the browser keeps the tree it already has, so a reload or a
-# rename-then-refresh costs one cheap directory walk instead of a full serialisation.
+# rename-then-refresh costs one cheap directory walk instead of a full serialisation. Both caps
+# matter: a 5000-note tree is ~380 kB, so sixteen accounts would pin six megabytes of trees
+# nobody is looking at, and a miss only costs one walk.
 TREE_CACHE_MAX = 16
+TREE_CACHE_MAX_BYTES = 2 * 1024 * 1024
 _tree_cache: dict[str, tuple[str, bytes, str]] = {}
+
+
+def _cached_tree_bytes() -> int:
+    return sum(len(entry[1]) for entry in _tree_cache.values())
 
 
 def _tree_body(owner: str) -> tuple[bytes, str]:
@@ -134,8 +144,11 @@ def _tree_body(owner: str) -> tuple[bytes, str]:
         return cached[1], cached[2]
     body = json.dumps({"tree": file_ops.get_tree(root)}, separators=(",", ":")).encode("utf-8")
     etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
-    if len(_tree_cache) >= TREE_CACHE_MAX and owner not in _tree_cache:
-        _tree_cache.pop(next(iter(_tree_cache)))
+    while _tree_cache and (
+        len(_tree_cache) >= TREE_CACHE_MAX
+        or _cached_tree_bytes() + len(body) > TREE_CACHE_MAX_BYTES
+    ):
+        del _tree_cache[next(iter(_tree_cache))]
     _tree_cache[owner] = (stamp, body, etag)
     return body, etag
 
@@ -299,21 +312,29 @@ def _first_admin() -> str | None:
 
 
 async def _sync_loop() -> None:
-    """Walk the recently-used accounts' folders every couple of seconds, off the request path.
+    """Walk the folders of accounts in use every couple of seconds, off the request path.
 
     The index has to notice edits made over SSH or by a sync tool, but doing that walk inside
     whichever request came first after the interval put a burst of filesystem work on a user's
-    latency. Idle accounts are skipped: nothing is watching them.
+    latency. So the walking happens here, and only for accounts somebody is using: after a
+    minute without a request the folder is left alone, and the searches that follow sync it
+    themselves (``sync_all_from_disk(max_age=…)`` in api_search). One open tab therefore costs
+    a walk per tick while it is being used and nothing at all while it is only looked at.
     """
     while True:
         await asyncio.sleep(SYNC_INTERVAL)
         now = time.monotonic()
-        owners = [
-            owner for owner, seen in _active_owners.items() if now - seen < SYNC_ACTIVE_WINDOW
-        ]
-        for owner in owners:
+        for owner, seen in list(_active_owners.items()):
+            if now - seen >= SYNC_ACTIVE_WINDOW:
+                # Quiet account: drop it from the map and let the next request sync instead.
+                _active_owners.pop(owner, None)
+                continue
             try:
-                await to_thread.run_sync(partial(database.sync_all_from_disk, owner))
+                # A search may have synced this account half a second ago; skip that duplicate
+                # walk without letting the interval stretch past two seconds.
+                await to_thread.run_sync(
+                    partial(database.sync_all_from_disk, owner, max_age=SYNC_INTERVAL / 2)
+                )
             except (OSError, RuntimeError):
                 # A folder that vanished or a database hiccup: try again next tick.
                 continue
@@ -1515,6 +1536,15 @@ def api_search(
     offset: int = Query(default=0, ge=0, le=100000),
     user: users.User = Depends(require_user),
 ):
+    # The background loop stops walking an account a minute after its last request, so the
+    # index this query would read can be older than the two seconds a search is meant to
+    # reflect. Syncing here — only when the last walk is that old — keeps an edit made over
+    # SSH visible on the next search without putting a walk on every keystroke.
+    try:
+        database.sync_all_from_disk(user.username, max_age=SYNC_INTERVAL)
+    except (OSError, sqlite3.Error):
+        # A folder that vanished must not turn a search into a 500; answer from the index.
+        logger.warning("index sync before search failed for %s", user.username)
     page = database.search_notes(user.username, q, offset=offset)
     return {"query": q, "results": page["results"], "has_more": page["has_more"]}
 

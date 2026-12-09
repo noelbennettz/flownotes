@@ -185,6 +185,64 @@ def compare_walkers():
     check("iter_note_stats agrees with a direct stat()", stats == expected)
 
 
+def check_sync_max_age():
+    """A fresh index is reused instead of re-walked, and a stale one is walked.
+
+    This runs in its own process and data directory: the connection and the per-owner sync
+    times live per process, so the two halves of the contract have to be observed away from
+    the running server. It is the mechanism that lets a search stay fresh while the
+    background loop confines its walking to accounts somebody is using.
+    """
+    data = HERE / "sync-data"
+    if data.exists():
+        shutil.rmtree(data)
+    script = """
+import os
+import sys
+from pathlib import Path
+
+os.environ["FLOWNOTES_DATA"] = sys.argv[1]
+from app import database, file_ops  # noqa: E402
+
+root = Path(sys.argv[1]) / "notes" / "admin"
+root.mkdir(parents=True, exist_ok=True)
+(root / "a.md").write_text("# A\\n\\nfirstword\\n", encoding="utf-8")
+file_ops.ensure_dirs()
+database.init_db()
+database.sync_all_from_disk("admin")
+
+# Written after the walk: a fresh index must not notice it, a stale one must.
+(root / "b.md").write_text("# B\\n\\nsecondword\\n", encoding="utf-8")
+skipped = database.sync_all_from_disk("admin", max_age=60)
+hits = database.search_notes("admin", "secondword")["results"]
+print("fresh-skip-ok" if skipped == {"updated": 0, "removed": 0} and not hits else "fresh-skip-FAIL")
+
+# What api_search does: pretend the last walk is older than its interval, then sync with that
+# interval as the ceiling. The note written meanwhile has to be found.
+database._last_sync["admin"] -= 5
+database.sync_all_from_disk("admin", max_age=2.0)
+hits = database.search_notes("admin", "secondword")["results"]
+print("stale-walk-ok" if hits else "stale-walk-FAIL")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(data)],
+        cwd=str(REPO),
+        env=dict(os.environ, PYTHONPATH=str(REPO)),
+        capture_output=True,
+        text=True,
+    )
+    check(
+        "a fresh index is reused instead of re-walked",
+        "fresh-skip-ok" in result.stdout,
+        (result.stdout + result.stderr)[-300:],
+    )
+    check(
+        "a stale index is walked before the search reads it",
+        "stale-walk-ok" in result.stdout,
+        (result.stdout + result.stderr)[-300:],
+    )
+
+
 def check_i18n_keys():
     """Every message the UI asks for exists in every locale, so none falls back to its key."""
     i18n = (REPO / "static" / "i18n.js").read_text(encoding="utf-8")
@@ -211,6 +269,7 @@ def main():
         )
 
     compare_walkers()
+    check_sync_max_age()
     check_i18n_keys()
 
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
@@ -425,6 +484,20 @@ def main():
             "deleted external note leaves the index",
             not any(hit["path"] == "proj/external.md" for hit in data["results"]),
         )
+
+        # The background loop only walks accounts somebody is using, so a search whose index
+        # has gone older than two seconds walks the disk itself before it answers. This is the
+        # call api_search makes; the loop would normally have covered it while the test was
+        # busy, which is why the contract itself is checked in check_sync_max_age().
+        external.write_text("# External\n\nfrom ssh again\n", encoding="utf-8")
+        time.sleep(2.1)
+        status, data, _ = client.json("GET", "/api/search?q=ssh+again")
+        check(
+            "an external edit is searchable within two seconds",
+            any(hit["path"] == "proj/external.md" for hit in data["results"]),
+            str(data["results"])[:160],
+        )
+        external.unlink()
 
         status, data, _ = client.json("POST", "/api/folder", {"path": "moved"})
         check("folder create works", status == 200)

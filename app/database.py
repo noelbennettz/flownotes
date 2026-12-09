@@ -11,6 +11,7 @@ import html
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -26,6 +27,11 @@ _lock = threading.RLock()
 # every save paid for a checkpoint. The app is one process with one write lock, so a
 # thread-local connection keeps the same serialisation with none of the churn.
 _local = threading.local()
+
+# Monotonic time of the last successful disk walk per owner. The background loop uses it to
+# skip an account that a request has just synced, and a search uses it to refuse to answer
+# from an index older than the loop's own interval.
+_last_sync: dict[str, float] = {}
 
 
 def _chmod_private() -> None:
@@ -199,6 +205,7 @@ def delete_owner_index(owner: str) -> None:
         for rowid in rowids:
             conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (rowid,))
         conn.execute("DELETE FROM notes_state WHERE owner = ?", (owner,))
+    _last_sync.pop(owner, None)
 
 
 def rename_path_index(owner: str, old_path: str, new_path: str) -> None:
@@ -249,14 +256,25 @@ def rename_path_index(owner: str, old_path: str, new_path: str) -> None:
             )
 
 
-def sync_all_from_disk(owner: str) -> dict[str, int]:
+def sync_all_from_disk(owner: str, *, max_age: float | None = None) -> dict[str, int]:
     """Compare one user's disk with the index; returns updated/removed counts.
 
     Everything is done in bulk: one walk for the disk side, then batched deletes and inserts,
     with the FTS rowid scan only when something actually changed. A cold index of a few
     thousand notes used to spend its time on a per-note SELECT/DELETE pair and a second stat()
     of every file.
+
+    ``max_age`` makes the walk conditional: when this owner was synced less than that many
+    seconds ago, the caller is told nothing changed without a filesystem pass. That is what
+    lets a search answer from a fresh index while the background loop confines its walking to
+    accounts somebody is actually using — the two together keep the index at most ``max_age``
+    stale without stat()ing every note of every open tab every two seconds.
     """
+    if max_age is not None:
+        last = _last_sync.get(owner)
+        if last is not None and time.monotonic() - last <= max_age:
+            return {"updated": 0, "removed": 0}
+
     root = file_ops.user_root(owner)
     disk: dict[str, tuple[float, int]] = {
         relative: (mtime, size) for relative, mtime, size in file_ops.iter_note_stats(root)
@@ -317,6 +335,7 @@ def sync_all_from_disk(owner: str) -> dict[str, int]:
                 states,
             )
             updated = len(rows)
+        _last_sync[owner] = time.monotonic()
     return {"updated": updated, "removed": removed}
 
 

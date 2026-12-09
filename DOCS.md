@@ -157,9 +157,14 @@ search index and loses the accounts, so export the notes first.
 `notes_fts` is an FTS5 table with `unicode61` tokenisation and the columns
 `owner, path, title, content`; `notes_state` stores `(owner, path, mtime, size)`.
 
-- A background task walks the folders of accounts that have been used in the last five minutes,
-  once every two seconds. Editing files over SSH therefore shows up without a restart, and no
-  request pays for the walk. Idle accounts are skipped.
+- A background task walks the folders of accounts that have been used in the last minute, once
+  every two seconds. Editing files over SSH therefore shows up without a restart, and no
+  request pays for the walk while a tab is in use.
+- Once an account has been quiet for that minute the background task leaves it alone, and
+  `GET /api/search` compares the disk with the index itself whenever the last walk is more than
+  two seconds old. A search never answers from an index older than that, so an edit made over
+  SSH is in the results on the next search even if the tab had been open and untouched for
+  hours. A search that arrives while the index is fresh costs no filesystem work.
 - `POST /api/resync` forces a full comparison and reports how many notes were updated or removed.
   It is the endpoint to call after restoring files by hand.
 - `init_db()` drops and recreates both tables when it finds an older schema without `owner`. The
@@ -503,7 +508,7 @@ default bridge, `172.18.0.1` for a compose network), not from `127.0.0.1`; check
 | --- | --- |
 | The container restarts with `Permission denied: '/app/data/notes'` | The entrypoint could not take ownership. It only chowns when the process starts as root, so remove `user:` from the compose service (or `--user` from `docker run`) and let `FLOWNOTES_UID`/`FLOWNOTES_GID` do the work. If the mount itself refuses `chown` (NFS root squash, read-only bind), fix it on the host: `sudo chown -R 1000:1000 data` or `chmod 777 data`. On rootless Docker set both ids to `0` in `.env`. |
 | `429` on login | The rate limit for that address and account is full. Wait five minutes, or restart the service to clear it. |
-| A note edited over SSH does not appear in search | Wait two seconds and refresh the tree, or run `POST /api/resync`. Accounts idle for more than five minutes are not scanned until they make a request. |
+| A note edited over SSH does not appear in search | The next search syncs the index first if the last walk is more than two seconds old, so refresh the search box. If it still does not appear, run `POST /api/resync`. |
 | Searching a Chinese word finds nothing | FTS tokenises whole CJK runs and the `LIKE` fallback runs only when FTS returns nothing. Try a shorter prefix. |
 | Upload rejected with `415` | Only PNG, JPEG, GIF, WebP and AVIF are accepted. |
 | Images `403` | You are signed in as another account; only the owner or an administrator may read them. |
