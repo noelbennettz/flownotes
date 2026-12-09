@@ -120,7 +120,7 @@ jobs:
       - name: Format and syntax
         run: |
           python3 -m py_compile app/*.py
-          python3 -m black --check app/
+          python3 -m black --check app/ tests/ scripts/
           for f in static/app.js static/editor.js static/settings.js static/ui.js static/i18n.js; do
             node --input-type=module --check < "$f"
           done

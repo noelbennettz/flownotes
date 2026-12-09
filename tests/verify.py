@@ -74,8 +74,6 @@ class Client:
         return status, (json.loads(payload) if payload else None), headers
 
 
-
-
 def old_list_note_paths(root: Path) -> list[str]:
     """The implementation this change replaced, kept here as the reference."""
     paths = []
@@ -198,7 +196,7 @@ def check_i18n_keys():
     blocks = list(re.finditer(r'^  "?([\w-]+)"?: \{$', i18n, re.M))
     for match in blocks:
         end = i18n.index("\n  },", match.end())
-        defined = set(re.findall(r'^    "([^"]+)":', i18n[match.end():end], re.M))
+        defined = set(re.findall(r'^    "([^"]+)":', i18n[match.end() : end], re.M))
         missing = sorted(used - defined)
         check(f"i18n {match.group(1)} defines every message the UI uses", not missing, missing[:8])
 
@@ -218,10 +216,21 @@ def main():
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
     server = subprocess.Popen(
         [
-            sys.executable, "-m", "uvicorn", "app.main:app",
-            "--host", HOST, "--port", str(PORT), "--log-level", "warning",
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            HOST,
+            "--port",
+            str(PORT),
+            "--log-level",
+            "warning",
         ],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     try:
         wait_for(PORT)
@@ -234,8 +243,11 @@ def main():
 
         # --- headers and compression -------------------------------------------------
         status, body, headers = client.raw("GET", "/", headers={"Accept-Encoding": "gzip"})
-        check("page shell is gzipped", headers.get("content-encoding") == "gzip",
-              str(headers.get("content-encoding")))
+        check(
+            "page shell is gzipped",
+            headers.get("content-encoding") == "gzip",
+            str(headers.get("content-encoding")),
+        )
         check("CSP still set", "default-src 'self'" in headers.get("content-security-policy", ""))
         check("nosniff still set", headers.get("x-content-type-options") == "nosniff")
         check("frame options still set", headers.get("x-frame-options") == "DENY")
@@ -245,13 +257,17 @@ def main():
         check("no gzip when the client does not accept it", "content-encoding" not in headers)
         check("identity body is the full shell", b'data-view="notes"' in body)
 
-        status, body, headers = client.raw("GET", "/static/app.js", headers={"Accept-Encoding": "gzip"})
+        status, body, headers = client.raw(
+            "GET", "/static/app.js", headers={"Accept-Encoding": "gzip"}
+        )
         check("static js is gzipped", headers.get("content-encoding") == "gzip")
         check("static keeps no-cache", headers.get("cache-control") == "no-cache")
         etag = headers.get("etag") or ""
         status, body, headers = client.raw("GET", "/static/app.js", headers={"If-None-Match": etag})
         check("static revalidation still answers 304", status == 304, str(status))
-        check("304 keeps the CSP", "default-src 'self'" in headers.get("content-security-policy", ""))
+        check(
+            "304 keeps the CSP", "default-src 'self'" in headers.get("content-security-policy", "")
+        )
 
         status, body, headers = client.raw("GET", "/api/me", headers={"Accept-Encoding": "gzip"})
         check("small JSON is left alone", "content-encoding" not in headers or len(body) > 500)
@@ -262,11 +278,17 @@ def main():
         )
         boundary = "----verifyboundary"
         form = (
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="p.png"\r\n'
-            "Content-Type: image/png\r\n\r\n"
-        ).encode() + png + f"\r\n--{boundary}--\r\n".encode()
+            (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="p.png"\r\n'
+                "Content-Type: image/png\r\n\r\n"
+            ).encode()
+            + png
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
         status, body, _ = client.raw(
-            "POST", "/api/upload", form,
+            "POST",
+            "/api/upload",
+            form,
             {"Content-Type": f"multipart/form-data; boundary={boundary}"},
         )
         uploaded = json.loads(body) if status == 200 else {}
@@ -281,7 +303,9 @@ def main():
         # --- tree and notes ---------------------------------------------------------
         status, data, _ = client.json("GET", "/api/tree")
         tree = data["tree"]
-        check("tree lists the folder first", bool(tree) and tree[0]["type"] == "folder", str(tree[:1]))
+        check(
+            "tree lists the folder first", bool(tree) and tree[0]["type"] == "folder", str(tree[:1])
+        )
         paths = []
 
         def walk(nodes):
@@ -317,9 +341,7 @@ def main():
         status, body, headers = client.raw("GET", "/api/tree")
         etag = headers.get("etag") or ""
         check("tree answers with an ETag", etag.startswith('"'), str(etag))
-        status, body, headers = client.raw(
-            "GET", "/api/tree", headers={"If-None-Match": etag}
-        )
+        status, body, headers = client.raw("GET", "/api/tree", headers={"If-None-Match": etag})
         check("unchanged tree answers 304", status == 304, str(status))
         check("304 carries no body", body == b"", repr(body[:40]))
 
@@ -335,7 +357,8 @@ def main():
             client.raw("GET", "/api/note?path=" + urllib.parse.quote("proj/etag-note.md"))[1]
         )["version"]
         client.json(
-            "PUT", "/api/note",
+            "PUT",
+            "/api/note",
             {"path": "proj/etag-note.md", "content": "# Etag\nmore\n", "base_version": version},
         )
         status, _, _ = client.raw("GET", "/api/tree", headers={"If-None-Match": new_etag})
@@ -345,30 +368,42 @@ def main():
             "DELETE", "/api/note?path=" + urllib.parse.quote("proj/etag-note.md")
         )
         status, body, headers = client.raw("GET", "/api/tree")
-        check("deleting a note changes the ETag again",
-              headers.get("etag") not in (None, new_etag), str(headers.get("etag")))
+        check(
+            "deleting a note changes the ETag again",
+            headers.get("etag") not in (None, new_etag),
+            str(headers.get("etag")),
+        )
 
         status, data, _ = client.json(
             "POST", "/api/note", {"path": "proj/new-note", "content": "# New\n"}
         )
-        check("note create returns a .md path",
-              status == 200 and data["path"] == "proj/new-note.md", str(data))
+        check(
+            "note create returns a .md path",
+            status == 200 and data["path"] == "proj/new-note.md",
+            str(data),
+        )
         version = data["version"]
         status, data, _ = client.json(
-            "PUT", "/api/note",
+            "PUT",
+            "/api/note",
             {"path": "proj/new-note.md", "content": "# New\nedited\n", "base_version": version},
         )
-        check("save with base_version succeeds",
-              status == 200 and data["version"] != version, str(status))
+        check(
+            "save with base_version succeeds",
+            status == 200 and data["version"] != version,
+            str(status),
+        )
         status, data, _ = client.json(
             "GET", "/api/note?path=" + urllib.parse.quote("proj/new-note.md")
         )
         check("saved text reads back", data["content"] == "# New\nedited\n", repr(data["content"]))
 
         status, data, _ = client.json("GET", "/api/search?q=edited")
-        check("search finds the new text",
-              any(hit["path"] == "proj/new-note.md" for hit in data["results"]),
-              str(data["results"])[:160])
+        check(
+            "search finds the new text",
+            any(hit["path"] == "proj/new-note.md" for hit in data["results"]),
+            str(data["results"])[:160],
+        )
 
         external = DATA / "notes" / "admin" / "proj" / "external.md"
         external.write_text("# External\n\nfrom ssh\n", encoding="utf-8")
@@ -378,14 +413,18 @@ def main():
         walk(data["tree"])
         check("external note appears in the tree", "proj/external.md" in paths)
         status, data, _ = client.json("GET", "/api/search?q=ssh")
-        check("external note is indexed",
-              any(hit["path"] == "proj/external.md" for hit in data["results"]))
+        check(
+            "external note is indexed",
+            any(hit["path"] == "proj/external.md" for hit in data["results"]),
+        )
         external.unlink()
         time.sleep(2.1)
         client.json("GET", "/api/tree")
         status, data, _ = client.json("GET", "/api/search?q=ssh")
-        check("deleted external note leaves the index",
-              not any(hit["path"] == "proj/external.md" for hit in data["results"]))
+        check(
+            "deleted external note leaves the index",
+            not any(hit["path"] == "proj/external.md" for hit in data["results"]),
+        )
 
         status, data, _ = client.json("POST", "/api/folder", {"path": "moved"})
         check("folder create works", status == 200)
@@ -394,16 +433,20 @@ def main():
         )
         check("folder rename works", status == 200 and data["new_path"] == "moved/proj", str(data))
         status, data, _ = client.json("GET", "/api/search?q=edited")
-        check("renamed folder reindexes its notes",
-              any(hit["path"] == "moved/proj/new-note.md" for hit in data["results"]),
-              str(data["results"])[:160])
+        check(
+            "renamed folder reindexes its notes",
+            any(hit["path"] == "moved/proj/new-note.md" for hit in data["results"]),
+            str(data["results"])[:160],
+        )
         status, data, _ = client.json(
             "DELETE", "/api/note?path=" + urllib.parse.quote("moved/proj/new-note.md")
         )
         check("delete works", status == 200)
         status, data, _ = client.json("GET", "/api/search?q=edited")
-        check("deleted note leaves the index",
-              not any(hit["path"] == "moved/proj/new-note.md" for hit in data["results"]))
+        check(
+            "deleted note leaves the index",
+            not any(hit["path"] == "moved/proj/new-note.md" for hit in data["results"]),
+        )
 
         status, body, headers = client.raw("GET", "/api/export")
         check("export returns a zip", status == 200 and body[:2] == b"PK", str(status))
@@ -418,9 +461,12 @@ def main():
             for index in range(15):
                 try:
                     status, payload, _ = local.raw(
-                        "PUT", "/api/note",
-                        {"path": "moved/proj/sub/n00.md",
-                         "content": f"# Note 0\n\nworker {worker} {index}\n"},
+                        "PUT",
+                        "/api/note",
+                        {
+                            "path": "moved/proj/sub/n00.md",
+                            "content": f"# Note 0\n\nworker {worker} {index}\n",
+                        },
                     )
                     if status != 200:
                         errors.append((worker, index, status, payload[:80]))
@@ -441,8 +487,11 @@ def main():
         status, data, _ = client.json(
             "GET", "/api/note?path=" + urllib.parse.quote("moved/proj/sub/n00.md")
         )
-        check("note file survived concurrent writes", "worker" in data["content"],
-              data["content"][:40])
+        check(
+            "note file survived concurrent writes",
+            "worker" in data["content"],
+            data["content"][:40],
+        )
 
         server.terminate()
         server.wait(timeout=10)
@@ -450,8 +499,11 @@ def main():
         for suffix in ("", "-wal", "-shm"):
             path = Path(f"{index}{suffix}")
             if path.exists():
-                check(f"index.db{suffix} is 0600",
-                      oct(path.stat().st_mode & 0o777) == "0o600", oct(path.stat().st_mode))
+                check(
+                    f"index.db{suffix} is 0600",
+                    oct(path.stat().st_mode & 0o777) == "0o600",
+                    oct(path.stat().st_mode),
+                )
     finally:
         if server.poll() is None:
             server.terminate()
@@ -466,4 +518,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

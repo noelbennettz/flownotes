@@ -1,4 +1,5 @@
 """Upload quota and orphan cleanup: the per-account cap and `gc-uploads`."""
+
 import http.client
 import json
 import os
@@ -96,9 +97,22 @@ def main():
         FLOWNOTES_UPLOAD_QUOTA_MB="1",
     )
     server = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT),
-         "--log-level", "warning"],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            HOST,
+            "--port",
+            str(PORT),
+            "--log-level",
+            "warning",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     try:
         assert wait_port(), "server did not start"
@@ -110,13 +124,16 @@ def main():
         check("an upload under the quota is accepted", status == 200, first)
         status, body = client.upload(PNG + b"0" * (600 * 1024))
         check("a second upload over the quota is refused", status == 413, body)
-        check("the refusal names the quota", "quota" in (body or {}).get("detail", "").lower(), body)
+        check(
+            "the refusal names the quota", "quota" in (body or {}).get("detail", "").lower(), body
+        )
         uploaded = [p.name for p in (DATA / "uploads" / "admin").iterdir()]
         check("the refused upload left no file", len(uploaded) == 1, uploaded)
 
         # One note points at the kept image; the other file becomes garbage.
         client.call(
-            "POST", "/api/note",
+            "POST",
+            "/api/note",
             {"path": "with-image.md", "content": f"![shot](/uploads/admin/{first['filename']})\n"},
         )
         status, second = client.upload(PNG + b"1" * 1024)
@@ -126,7 +143,9 @@ def main():
         status, listing = client.call("GET", "/api/admin/users")
         row = listing["users"][0]
         check("the listing reports usage", row["usage_bytes"] > 0, row)
-        check("the listing reports the environment default", listing["default_quota_mb"] == 1, listing)
+        check(
+            "the listing reports the environment default", listing["default_quota_mb"] == 1, listing
+        )
         status, body = client.call("PATCH", "/api/admin/users/admin", {"quota_mb": 0})
         check("0 lifts the limit", status == 200 and body["user"]["quota_mb"] == 0, body)
         status, big = client.upload(PNG + b"2" * (2 * 1024 * 1024))
@@ -151,14 +170,16 @@ def main():
     expected = {second["filename"], big["filename"]}
     check("gc lists every unreferenced upload", set(dry["removed"]) == expected, dry)
     check("gc keeps the referenced one", first["filename"] not in dry["removed"], dry)
-    check("gc with dry_run deletes nothing",
-          len(list((DATA / "uploads" / "admin").iterdir())) == 3)
+    check("gc with dry_run deletes nothing", len(list((DATA / "uploads" / "admin").iterdir())) == 3)
     applied = file_ops.gc_uploads("admin", dry_run=False)
     check("gc --apply removes exactly those files", set(applied["removed"]) == expected, applied)
     remaining = [p.name for p in (DATA / "uploads" / "admin").iterdir()]
     check("the referenced image survives", remaining == [first["filename"]], remaining)
-    check("uploads_bytes counts what is left",
-          file_ops.uploads_bytes("admin") == (DATA / "uploads" / "admin" / first["filename"]).stat().st_size)
+    check(
+        "uploads_bytes counts what is left",
+        file_ops.uploads_bytes("admin")
+        == (DATA / "uploads" / "admin" / first["filename"]).stat().st_size,
+    )
 
     print()
     if failures:

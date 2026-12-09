@@ -1,4 +1,5 @@
 """Behaviour checks for the trash: delete -> restore, collisions, purge, admin settings."""
+
 import json
 import os
 import shutil
@@ -66,6 +67,7 @@ class Client:
             parsed = data
         return response.status, parsed
 
+
 def main():
     if DATA.exists():
         shutil.rmtree(DATA)
@@ -76,9 +78,22 @@ def main():
 
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
     server = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT),
-         "--log-level", "warning"],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            HOST,
+            "--port",
+            str(PORT),
+            "--log-level",
+            "warning",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     try:
         assert wait_port(), "server did not start"
@@ -102,8 +117,9 @@ def main():
         _status, listing = client.call("GET", "/api/trash")
         entries = (listing or {}).get("entries") or []
         check("the trash lists the note", any(e["path"] == "a.md" for e in entries), listing)
-        check("the listing reports the default retention",
-              listing.get("retention_days") == 7, listing)
+        check(
+            "the listing reports the default retention", listing.get("retention_days") == 7, listing
+        )
         status, restored = client.call(
             "POST", "/api/trash/restore", {"stamp": stamp, "path": "a.md"}
         )
@@ -117,16 +133,24 @@ def main():
         # 3. A folder delete keeps the tree, and a restore brings the file back.
         _status, body = client.call("DELETE", "/api/note?path=sub")
         sub_stamp = (body or {}).get("trash")
-        check("deleting a folder moves the whole folder",
-              (notes / ".trash" / str(sub_stamp) / "sub" / "b.md").is_file())
+        check(
+            "deleting a folder moves the whole folder",
+            (notes / ".trash" / str(sub_stamp) / "sub" / "b.md").is_file(),
+        )
         _status, listing = client.call("GET", "/api/trash")
-        check("the folder's note is listed individually",
-              any(e["path"] == "sub/b.md" for e in listing["entries"]), listing)
+        check(
+            "the folder's note is listed individually",
+            any(e["path"] == "sub/b.md" for e in listing["entries"]),
+            listing,
+        )
         _status, restored = client.call(
             "POST", "/api/trash/restore", {"stamp": sub_stamp, "path": "sub/b.md"}
         )
-        check("restoring a note from a deleted folder recreates its folder",
-              (notes / "sub" / "b.md").read_text() == "second note\n", restored)
+        check(
+            "restoring a note from a deleted folder recreates its folder",
+            (notes / "sub" / "b.md").read_text() == "second note\n",
+            restored,
+        )
 
         # 4. Restoring onto an existing name keeps both.
         _status, body = client.call("DELETE", "/api/note?path=a.md")
@@ -136,16 +160,16 @@ def main():
             "POST", "/api/trash/restore", {"stamp": stamp2, "path": "a.md"}
         )
         check("a name clash restores as `-2`", restored.get("path") == "a-2.md", restored)
-        check("both versions exist",
-              (notes / "a.md").read_text() == "newer text\n"
-              and (notes / "a-2.md").read_text() == "first version\n")
+        check(
+            "both versions exist",
+            (notes / "a.md").read_text() == "newer text\n"
+            and (notes / "a-2.md").read_text() == "first version\n",
+        )
 
         # 5. Permanent deletion: one entry, then the rest.
         _status, body = client.call("DELETE", "/api/note?path=a-2.md")
         entry_stamp = body["trash"]
-        _status, emptied = client.call(
-            "DELETE", "/api/trash?stamp=" + entry_stamp + "&path=a-2.md"
-        )
+        _status, emptied = client.call("DELETE", "/api/trash?stamp=" + entry_stamp + "&path=a-2.md")
         check("deleting one trash entry answers 200", emptied.get("ok") is True, emptied)
         check("that entry is gone from the trash", not (notes / "a-2.md").exists())
         _status, emptied = client.call("DELETE", "/api/trash")
@@ -168,10 +192,15 @@ def main():
         status, body = client.call("PATCH", "/api/admin/settings", {"trash_retention_days": 366})
         check("366 days is rejected", status == 400, body)
         status, body = client.call("PATCH", "/api/admin/settings", {"trash_retention_days": 0})
-        check("0 means keep forever and is accepted",
-              status == 200 and body["trash_retention_days"] == 0, body)
-        check("the setting is stored as 0600",
-              oct((DATA / "settings.json").stat().st_mode & 0o777) == "0o600")
+        check(
+            "0 means keep forever and is accepted",
+            status == 200 and body["trash_retention_days"] == 0,
+            body,
+        )
+        check(
+            "the setting is stored as 0600",
+            oct((DATA / "settings.json").stat().st_mode & 0o777) == "0o600",
+        )
     finally:
         server.terminate()
         server.wait(timeout=10)
@@ -201,4 +230,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

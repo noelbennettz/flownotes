@@ -1,4 +1,5 @@
 """Ops checks: /healthz, the read-only data dir, the single-process lock and the log lines."""
+
 import http.client
 import json
 import os
@@ -60,11 +61,27 @@ def call(port, method, path, body=None, cookie=""):
 def start(port, log_path):
     log = open(log_path, "wb")
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
-    return subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(port),
-         "--log-level", "warning"],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=log,
-    ), log
+    return (
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "app.main:app",
+                "--host",
+                HOST,
+                "--port",
+                str(port),
+                "--log-level",
+                "warning",
+            ],
+            cwd=str(REPO),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+        ),
+        log,
+    )
 
 
 def main():
@@ -85,8 +102,7 @@ def main():
         notes.chmod(0o500)
         try:
             status, body, _ = call(PORT, "GET", "/healthz")
-            check("healthz answers 503 when notes cannot be written",
-                  status == 503, body)
+            check("healthz answers 503 when notes cannot be written", status == 503, body)
         finally:
             notes.chmod(mode)
 
@@ -96,8 +112,7 @@ def main():
             if second.poll() is not None:
                 break
             time.sleep(0.1)
-        check("a second process exits instead of running", second.poll() is not None,
-              second.poll())
+        check("a second process exits instead of running", second.poll() is not None, second.poll())
         text = second_log.read_text(errors="replace")
         check("the error names the single-process rule", "one process" in text, text[-300:])
 
@@ -114,9 +129,14 @@ def main():
         log_text = first_log.read_text(errors="replace")
         check("a failed sign-in is logged", "sign-in failed" in log_text)
         check("a successful sign-in is logged", "signed in admin" in log_text)
-        check("a deletion is logged with its path", "moved to trash" in log_text and "gone.md" in log_text)
-        check("no password ever reaches the log", "wrong-pass" not in log_text
-              and "verify-password" not in log_text)
+        check(
+            "a deletion is logged with its path",
+            "moved to trash" in log_text and "gone.md" in log_text,
+        )
+        check(
+            "no password ever reaches the log",
+            "wrong-pass" not in log_text and "verify-password" not in log_text,
+        )
     finally:
         server.terminate()
         try:
@@ -126,6 +146,8 @@ def main():
         if second is not None and second.poll() is None:
             second.terminate()
         handle.close()
+        if second_handle is not None:
+            second_handle.close()
         for path in (first_log, second_log):
             path.unlink(missing_ok=True)
 
@@ -134,8 +156,10 @@ def main():
 
     db = DATA / "index.db"
     with sqlite3.connect(db) as conn:
-        check("the schema version is stamped on start",
-              conn.execute("PRAGMA user_version").fetchone()[0] == 3)
+        check(
+            "the schema version is stamped on start",
+            conn.execute("PRAGMA user_version").fetchone()[0] == 3,
+        )
         # Recreate the pre-quota layout so the restart has to run the ALTER branch.
         conn.execute("ALTER TABLE users DROP COLUMN quota_mb")
         conn.execute("PRAGMA user_version = 1")
@@ -146,18 +170,26 @@ def main():
     try:
         assert wait_port(PORT + 2), "the upgraded server did not start"
         with sqlite3.connect(db) as conn:
-            check("the upgrade stamps the current version",
-                  conn.execute("PRAGMA user_version").fetchone()[0] == 3)
+            check(
+                "the upgrade stamps the current version",
+                conn.execute("PRAGMA user_version").fetchone()[0] == 3,
+            )
             columns = [row[1] for row in conn.execute("PRAGMA table_info(users)")]
             check("the upgrade adds the quota column", "quota_mb" in columns, columns)
         backup = DATA / "accounts-backup.json"
         check("the upgrade writes an accounts backup", backup.is_file())
         check("the backup is 0600", oct(backup.stat().st_mode & 0o777) == "0o600")
         payload = json.loads(backup.read_text())
-        check("the backup holds the administrator",
-              [row["username"] for row in payload["accounts"]] == ["admin"], payload)
-        check("the backup keeps the password hash",
-              payload["accounts"][0]["password_hash"].startswith("scrypt$"), payload)
+        check(
+            "the backup holds the administrator",
+            [row["username"] for row in payload["accounts"]] == ["admin"],
+            payload,
+        )
+        check(
+            "the backup keeps the password hash",
+            payload["accounts"][0]["password_hash"].startswith("scrypt$"),
+            payload,
+        )
     finally:
         upgraded.terminate()
         try:

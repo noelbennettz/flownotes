@@ -48,7 +48,7 @@ end-to-end smoke test. The same commands locally:
 
 ```bash
 python3 -m py_compile app/*.py
-python3 -m black --check app/
+python3 -m black --check app/ tests/ scripts/
 for f in static/app.js static/editor.js static/settings.js static/ui.js static/i18n.js; do
   node --input-type=module --check < "$f" || exit 1
 done
@@ -89,7 +89,7 @@ Two config files pin the style: `pyproject.toml` (black, line length 100) and
 `.prettierrc.json` (print width 110, double quotes, semicolons). Run both before committing:
 
 ```bash
-python -m black app/                       # pip install black
+python -m black app/ tests/ scripts/        # pip install black
 npx prettier@3.4.2 --write static/*.js app/templates/*.html
 ```
 

@@ -4,6 +4,7 @@ Runs a real uvicorn against a throwaway data directory and drives headless Chrom
 so the checks cover the click handler, the dialog and the autosave round-trip, not just the
 serialiser.
 """
+
 import json
 import os
 import shutil
@@ -58,9 +59,22 @@ def main():
 
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
     server = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT),
-         "--log-level", "warning"],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            HOST,
+            "--port",
+            str(PORT),
+            "--log-level",
+            "warning",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     chrome = None
     try:
@@ -73,29 +87,43 @@ def main():
             shutil.rmtree(PROFILE)
         PROFILE.mkdir(parents=True)
         chrome = subprocess.Popen(
-            ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-             f"--user-data-dir={PROFILE}", f"--remote-debugging-port={DEBUG_PORT}",
-             "--window-size=1280,800", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [
+                "google-chrome",
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                f"--user-data-dir={PROFILE}",
+                f"--remote-debugging-port={DEBUG_PORT}",
+                "--window-size=1280,800",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         cdp = CDP(DEBUG_PORT)
         for domain in ("Page", "Runtime", "Network"):
             cdp.send(f"{domain}.enable")
-        cdp.send("Network.setCookie", {
-            "name": "flownotes_session",
-            "value": api.cookie.split("=", 1)[1],
-            "domain": HOST,
-            "path": "/",
-        })
+        cdp.send(
+            "Network.setCookie",
+            {
+                "name": "flownotes_session",
+                "value": api.cookie.split("=", 1)[1],
+                "domain": HOST,
+                "path": "/",
+            },
+        )
         # Collect page-side errors so a silent exception in a handler is visible.
-        cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-            "source": (
-                "window.__errs = [];"
-                "addEventListener('error', (e) => __errs.push(String(e.message)));"
-                "addEventListener('unhandledrejection',"
-                " (e) => __errs.push(String((e.reason && e.reason.message) || e.reason)));"
-            )
-        })
+        cdp.send(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": (
+                    "window.__errs = [];"
+                    "addEventListener('error', (e) => __errs.push(String(e.message)));"
+                    "addEventListener('unhandledrejection',"
+                    " (e) => __errs.push(String((e.reason && e.reason.message) || e.reason)));"
+                )
+            },
+        )
 
         def click_element(selector):
             rect = cdp.eval(
@@ -107,10 +135,16 @@ def main():
             if not rect:
                 return False
             for kind in ("mousePressed", "mouseReleased"):
-                cdp.send("Input.dispatchMouseEvent", {
-                    "type": kind, "x": rect["x"], "y": rect["y"],
-                    "button": "left", "clickCount": 1,
-                })
+                cdp.send(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": kind,
+                        "x": rect["x"],
+                        "y": rect["y"],
+                        "button": "left",
+                        "clickCount": 1,
+                    },
+                )
             return True
 
         def diagnostics():
@@ -123,8 +157,9 @@ def main():
             )
 
         def open_note(name):
-            cdp.send("Page.navigate",
-                     {"url": f"http://{HOST}:{PORT}/?note={urllib.parse.quote(name)}"})
+            cdp.send(
+                "Page.navigate", {"url": f"http://{HOST}:{PORT}/?note={urllib.parse.quote(name)}"}
+            )
             assert wait_until(lambda: cdp.eval("!!document.querySelector('.tiptap')"), 15)
             time.sleep(0.8)
 
@@ -141,10 +176,17 @@ def main():
 
         def key(key_name, code, vk, modifiers=0):
             for kind in ("keyDown", "keyUp"):
-                cdp.send("Input.dispatchKeyEvent", {
-                    "type": kind, "modifiers": modifiers, "key": key_name,
-                    "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk,
-                })
+                cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": kind,
+                        "modifiers": modifiers,
+                        "key": key_name,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                    },
+                )
 
         def fill_link_dialog(text, href):
             cdp.eval(
@@ -156,36 +198,51 @@ def main():
 
         # 1. A link to another note opens it in the app instead of navigating away.
         open_note("links.md")
-        check("the note link is rendered as an anchor",
-              bool(cdp.eval("!!document.querySelector('.tiptap a[href=\"sub/b.md\"]')")))
-        check("a web link opens in a new tab", cdp.eval(
-            "(() => { const a = document.querySelector('.tiptap a[href=\"https://example.com\"]');"
-            " return !!a && a.getAttribute('target') === '_blank'"
-            " && (a.getAttribute('rel') || '').includes('noopener'); })()"))
+        check(
+            "the note link is rendered as an anchor",
+            bool(cdp.eval("!!document.querySelector('.tiptap a[href=\"sub/b.md\"]')")),
+        )
+        check(
+            "a web link opens in a new tab",
+            cdp.eval(
+                "(() => { const a = document.querySelector('.tiptap a[href=\"https://example.com\"]');"
+                " return !!a && a.getAttribute('target') === '_blank'"
+                " && (a.getAttribute('rel') || '').includes('noopener'); })()"
+            ),
+        )
         click_element('.tiptap a[href="sub/b.md"]')
         ok = wait_until(lambda: "note=sub%2Fb.md" in cdp.eval("location.search"), 8)
         check("clicking a note link switches the open note", ok, cdp.eval("location.search"))
-        check("the linked note is loaded",
-              "second note." in cdp.eval("document.querySelector('.tiptap').innerText"))
+        check(
+            "the linked note is loaded",
+            "second note." in cdp.eval("document.querySelector('.tiptap').innerText"),
+        )
         check("a note link stays in the same document", bool(cdp.eval("location.pathname === '/'")))
 
         # 2. Ctrl/Cmd+Shift+K inserts a link at the caret.
         open_note("links.md")
         focus_end()
         key("K", "KeyK", 75, modifiers=10)  # Ctrl + Shift
-        check("the shortcut opens the link dialog",
-              wait_until(lambda: not cdp.eval("document.getElementById('link-dialog').hidden"), 5))
+        check(
+            "the shortcut opens the link dialog",
+            wait_until(lambda: not cdp.eval("document.getElementById('link-dialog').hidden"), 5),
+        )
         fill_link_dialog("crit", "https://example.com/crit")
         time.sleep(1.8)
         saved = read("links.md")
-        check("the shortcut writes `[text](url)`", "[crit](https://example.com/crit)" in saved, saved)
+        check(
+            "the shortcut writes `[text](url)`", "[crit](https://example.com/crit)" in saved, saved
+        )
 
         # Typing after the inserted link must not silently extend it.
         cdp.send("Input.insertText", {"text": "Z"})
         time.sleep(1.6)
         saved = read("links.md")
-        check("typing after an inserted link is plain text",
-              "[crit](https://example.com/crit)Z" in saved, saved)
+        check(
+            "typing after an inserted link is plain text",
+            "[crit](https://example.com/crit)Z" in saved,
+            saved,
+        )
 
         # 3. /link does the same from the slash menu. A real Enter starts the paragraph; typing
         # the command one character at a time keeps the final "k" from landing after Enter.
@@ -194,19 +251,25 @@ def main():
         for character in ("/", "l", "i", "n", "k"):
             cdp.send("Input.insertText", {"text": character})
             time.sleep(0.05)
-        check("the slash menu offers Link",
-              wait_until(lambda: not cdp.eval("document.querySelector('.slash-menu').hidden"), 5),
-              diagnostics())
+        check(
+            "the slash menu offers Link",
+            wait_until(lambda: not cdp.eval("document.querySelector('.slash-menu').hidden"), 5),
+            diagnostics(),
+        )
         key("Enter", "Enter", 13)
         opened = wait_until(
-            lambda: not cdp.eval("document.getElementById('link-dialog').hidden"), 5)
+            lambda: not cdp.eval("document.getElementById('link-dialog').hidden"), 5
+        )
         check("choosing /link opens the dialog", opened, diagnostics())
         fill_link_dialog("b note", "sub/b.md")
         time.sleep(1.8)
         saved = read("links.md")
         check("`/link` writes a note link", "[b note](sub/b.md)" in saved, saved)
-        check("the earlier links are still intact",
-              "[to b](sub/b.md)" in saved and "[crit](https://example.com/crit)" in saved, saved)
+        check(
+            "the earlier links are still intact",
+            "[to b](sub/b.md)" in saved and "[crit](https://example.com/crit)" in saved,
+            saved,
+        )
 
         # 4. An empty destination must not write a broken link.
         focus_end()
@@ -235,4 +298,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

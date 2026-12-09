@@ -5,6 +5,7 @@ feeds it a Markdown source, makes one edit (which is what triggers a full re-ser
 and, in the app, the 600 ms autosave), and prints the Markdown that would be written back.
 No server, no session, no websocket: `--dump-dom` is enough.
 """
+
 import functools
 import html
 import http.server
@@ -21,7 +22,7 @@ HARNESS = REPO / ".harness-link.html"
 PORT = 8132
 
 SOURCE = (
-    "A [Cline](https://cline.bot \"home\") link.\n"
+    'A [Cline](https://cline.bot "home") link.\n'
     "An autolink <https://example.com>.\n"
     "A bare URL https://example.org/page.\n"
     "A reference [ref][1] link.\n"
@@ -70,10 +71,18 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         dom = subprocess.run(
-            ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-             "--dump-dom", "--virtual-time-budget=6000",
-             f"http://127.0.0.1:{PORT}/{HARNESS.name}"],
-            capture_output=True, text=True, timeout=120,
+            [
+                "google-chrome",
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--dump-dom",
+                "--virtual-time-budget=6000",
+                f"http://127.0.0.1:{PORT}/{HARNESS.name}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
         ).stdout
     finally:
         server.shutdown()
@@ -94,12 +103,14 @@ def main():
     check("an inline link keeps its title", 'https://cline.bot "home"' in saved, saved)
     check("an autolink is written back as `<url>`", "<https://example.com>" in saved, saved)
     check("a bare URL is left as plain text", "https://example.org/page" in saved, saved)
-    check("a reference link is canonicalised to inline form",
-          "[ref](https://example.net/ref)" in saved, saved)
+    check(
+        "a reference link is canonicalised to inline form",
+        "[ref](https://example.net/ref)" in saved,
+        saved,
+    )
     check("a `.md` note link is left as written", "[other](notes/other.md)" in saved, saved)
     check("`javascript:` never becomes an href", not any("javascript:" in h for h in hrefs), hrefs)
-    check("a `javascript:` link stays inert text",
-          "\\[x\\](javascript:alert(1))" in saved, saved)
+    check("a `javascript:` link stays inert text", "\\[x\\](javascript:alert(1))" in saved, saved)
     check("footnotes stay escaped (documented as unsupported)", "\\[^1\\]" in saved, saved)
     check("`<` and `>` in text are untouched", "a < b and vector<int>." in saved, saved)
 

@@ -1,4 +1,5 @@
 """Paste paths: markdown text with a table, an HTML table with merged cells, and highlighting."""
+
 import json
 import os
 import shutil
@@ -18,9 +19,9 @@ DEBUG_PORT = 9345
 
 MARKDOWN_TABLE = "| feature | state |\n| --- | --- |\n| tables | yes |\n"
 HTML_TABLE = (
-    '<table><tbody>'
+    "<table><tbody>"
     '<tr><th colspan="2">merged header</th></tr>'
-    '<tr><td>a</td><td>b</td></tr>'
+    "<tr><td>a</td><td>b</td></tr>"
     "</tbody></table>"
 )
 
@@ -46,9 +47,22 @@ def main():
 
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
     server = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT),
-         "--log-level", "warning"],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            HOST,
+            "--port",
+            str(PORT),
+            "--log-level",
+            "warning",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     chrome = None
     try:
@@ -61,24 +75,36 @@ def main():
             shutil.rmtree(PROFILE)
         PROFILE.mkdir(parents=True)
         chrome = subprocess.Popen(
-            ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-             f"--user-data-dir={PROFILE}", f"--remote-debugging-port={DEBUG_PORT}",
-             "--window-size=1280,800", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [
+                "google-chrome",
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                f"--user-data-dir={PROFILE}",
+                f"--remote-debugging-port={DEBUG_PORT}",
+                "--window-size=1280,800",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         cdp = CDP(DEBUG_PORT)
         for domain in ("Page", "Runtime", "Network"):
             cdp.send(f"{domain}.enable")
-        cdp.send("Network.setCookie", {
-            "name": "flownotes_session",
-            "value": api.cookie.split("=", 1)[1],
-            "domain": HOST,
-            "path": "/",
-        })
+        cdp.send(
+            "Network.setCookie",
+            {
+                "name": "flownotes_session",
+                "value": api.cookie.split("=", 1)[1],
+                "domain": HOST,
+                "path": "/",
+            },
+        )
 
         def open_note(name):
-            cdp.send("Page.navigate",
-                     {"url": f"http://{HOST}:{PORT}/?note={urllib.parse.quote(name)}"})
+            cdp.send(
+                "Page.navigate", {"url": f"http://{HOST}:{PORT}/?note={urllib.parse.quote(name)}"}
+            )
             for _ in range(80):
                 try:
                     if cdp.eval("!!document.querySelector('.tiptap')"):
@@ -89,8 +115,7 @@ def main():
             time.sleep(0.8)
 
         def paste(kind, text):
-            cdp.eval(
-                f"""
+            cdp.eval(f"""
                 (() => {{
                   const editor = document.querySelector('.tiptap');
                   editor.focus();
@@ -104,8 +129,7 @@ def main():
                   }}));
                   return 'pasted';
                 }})()
-                """
-            )
+                """)
             time.sleep(1.8)
 
         def read(name):
@@ -117,12 +141,16 @@ def main():
         saved = read("empty.md")
         check("a pasted Markdown table becomes a table", "| feature | state |" in saved, saved)
         check("the pasted table keeps its cells", "| tables | yes |" in saved, saved)
-        check("the DOM has a real table", bool(cdp.eval("!!document.querySelector('.tiptap table')")))
+        check(
+            "the DOM has a real table", bool(cdp.eval("!!document.querySelector('.tiptap table')"))
+        )
 
         open_note("html.md")
         paste("text/html", HTML_TABLE)
         saved = read("html.md")
-        check("a pasted HTML table becomes a table", "|" in saved and "merged header" in saved, saved)
+        check(
+            "a pasted HTML table becomes a table", "|" in saved and "merged header" in saved, saved
+        )
         check("merged cells are flattened (no colspan)", "colspan" not in saved.lower(), saved)
         check("both body cells survive", "a" in saved and "b" in saved, saved)
 

@@ -1,4 +1,5 @@
 """Draft checks: a save that never lands leaves recoverable text; restore, discard, clear on save."""
+
 import json
 import os
 import shutil
@@ -63,9 +64,22 @@ def main():
 
     env = dict(os.environ, FLOWNOTES_DATA=str(DATA), PYTHONPATH=str(REPO))
     server = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", HOST, "--port", str(PORT),
-         "--log-level", "warning"],
-        cwd=str(REPO), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            HOST,
+            "--port",
+            str(PORT),
+            "--log-level",
+            "warning",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
     chrome = None
     try:
@@ -78,25 +92,39 @@ def main():
             shutil.rmtree(PROFILE)
         PROFILE.mkdir(parents=True)
         chrome = subprocess.Popen(
-            ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-             f"--user-data-dir={PROFILE}", f"--remote-debugging-port={DEBUG_PORT}",
-             "--window-size=1280,900", "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [
+                "google-chrome",
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                f"--user-data-dir={PROFILE}",
+                f"--remote-debugging-port={DEBUG_PORT}",
+                "--window-size=1280,900",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         cdp = CDP(DEBUG_PORT)
         for domain in ("Page", "Runtime", "Network"):
             cdp.send(f"{domain}.enable")
-        cdp.send("Network.setCookie", {
-            "name": "flownotes_session",
-            "value": api.cookie.split("=", 1)[1],
-            "domain": HOST,
-            "path": "/",
-        })
+        cdp.send(
+            "Network.setCookie",
+            {
+                "name": "flownotes_session",
+                "value": api.cookie.split("=", 1)[1],
+                "domain": HOST,
+                "path": "/",
+            },
+        )
 
         def open_note():
-            cdp.send("Page.navigate", {
-                "url": f"http://{HOST}:{PORT}/?note=" + urllib.parse.quote("a.md"),
-            })
+            cdp.send(
+                "Page.navigate",
+                {
+                    "url": f"http://{HOST}:{PORT}/?note=" + urllib.parse.quote("a.md"),
+                },
+            )
             assert wait_until(lambda: cdp.eval("!!document.querySelector('.tiptap')"), 15)
             time.sleep(0.6)
 
@@ -115,10 +143,11 @@ def main():
                 " const s = window.getSelection(); s.selectAllChildren(ed); s.collapseToEnd();"
                 " return 1; })()"
             )
+
         # 1. A save that never completes leaves a draft; reloading offers it back.
-        script_id = cdp.send(
-            "Page.addScriptToEvaluateOnNewDocument", {"source": BLOCK_SAVE}
-        )["identifier"]
+        script_id = cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": BLOCK_SAVE})[
+            "identifier"
+        ]
         open_note()
         focus_end()
         cdp.send("Input.insertText", {"text": " typed but not saved"})
@@ -126,18 +155,32 @@ def main():
         check("the failed save left a draft", draft_keys() != "[]", draft_keys())
         cdp.send("Page.reload", {})
         time.sleep(1.0)
-        check("the draft prompt appears after a reload", wait_until(
-            lambda: not cdp.eval("document.getElementById('confirm-dialog').hidden"), 10))
-        check("the prompt names the note", "a.md" in cdp.eval(
-            "document.getElementById('confirm-body').textContent"))
+        check(
+            "the draft prompt appears after a reload",
+            wait_until(
+                lambda: not cdp.eval("document.getElementById('confirm-dialog').hidden"), 10
+            ),
+        )
+        check(
+            "the prompt names the note",
+            "a.md" in cdp.eval("document.getElementById('confirm-body').textContent"),
+        )
         cdp.send("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_id})
         cdp.eval("window.__unblockSave && window.__unblockSave()")
         cdp.eval("document.getElementById('confirm-ok').click()")
-        check("restored text reaches the editor", wait_until(
-            lambda: "typed but not saved" in cdp.eval(
-                "document.querySelector('.tiptap').innerText"), 10))
-        check("the restored text is saved", wait_until(
-            lambda: "typed but not saved" in server_text(), 10), server_text())
+        check(
+            "restored text reaches the editor",
+            wait_until(
+                lambda: "typed but not saved"
+                in cdp.eval("document.querySelector('.tiptap').innerText"),
+                10,
+            ),
+        )
+        check(
+            "the restored text is saved",
+            wait_until(lambda: "typed but not saved" in server_text(), 10),
+            server_text(),
+        )
         check("the draft is cleared after the save", wait_until(lambda: draft_keys() == "[]", 10))
 
         # 2. Discarding keeps the server text and drops the draft.
@@ -148,20 +191,26 @@ def main():
         cdp.send("Page.reload", {})
         time.sleep(1.0)
         assert wait_until(
-            lambda: not cdp.eval("document.getElementById('confirm-dialog').hidden"), 10)
+            lambda: not cdp.eval("document.getElementById('confirm-dialog').hidden"), 10
+        )
         cdp.eval("document.getElementById('confirm-cancel').click()")
         time.sleep(0.5)
         editor_text = cdp.eval("document.querySelector('.tiptap').innerText")
-        check("discarding keeps the server text",
-              "typed but not saved" in editor_text and "discard me" not in editor_text,
-              editor_text)
+        check(
+            "discarding keeps the server text",
+            "typed but not saved" in editor_text and "discard me" not in editor_text,
+            editor_text,
+        )
         check("the discarded draft is gone", draft_keys() == "[]", draft_keys())
 
         # 3. A normal autosave leaves no draft behind.
         focus_end()
         cdp.send("Input.insertText", {"text": " saved"})
-        check("the autosave stores the text", wait_until(lambda: "saved" in server_text(), 10),
-              server_text())
+        check(
+            "the autosave stores the text",
+            wait_until(lambda: "saved" in server_text(), 10),
+            server_text(),
+        )
         check("no draft survives a successful save", draft_keys() == "[]", draft_keys())
     finally:
         if chrome is not None:
@@ -183,4 +232,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
