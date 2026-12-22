@@ -9,6 +9,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt   # requirements.txt plus websocket-client and black
 
 python tests/verify.py        # headers, compression, index sync, 304s, concurrent writes
+python tests/merge_check.py   # three-way merge: line pass, character pass, conflict fallback
 python tests/link_check.py    # Markdown round-trip: links, autolinks, footnotes, < >
 python tests/trash_check.py   # delete -> trash -> restore -> collision -> purge -> settings
 python tests/ops_check.py     # /healthz, read-only data dir, single-process lock, logs, schema
@@ -26,6 +27,7 @@ python tests/search.py        # page size, Load more, a new query resetting the 
 python tests/draft_ui.py      # a blocked save leaves a draft: restore, discard, clear on save
 python tests/quota_ui.py      # admin sets a per-account storage limit from the users list
 python tests/ui_check.py      # lazy tree rendering, search, autosave, no console exceptions
+python tests/sync_ui.py       # foreground polling, merge application, caret and conflict UI
 ```
 
 `google-chrome` must be on `PATH` for the browser tests. `FLOWNOTES_REPO` overrides the checkout

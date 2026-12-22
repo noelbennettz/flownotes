@@ -19,6 +19,7 @@ from contextlib import suppress
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Callable
 
 DATA_DIR = Path(
     os.environ.get("FLOWNOTES_DATA") or Path(__file__).resolve().parent.parent / "data"
@@ -30,10 +31,20 @@ NOTE_SUFFIX = ".md"
 MAX_NAME_BYTES = 255
 MAX_PATH_CHARS = 1024
 
-# Automatic merging is line-based. SequenceMatcher is quadratic in the worst case, and the
-# request runs in a worker thread, so very large notes fall back to keeping both versions.
+# Automatic merging starts line-based. A conflicting block of lines is retried character by
+# character, so two people editing different sentences of one paragraph still merge. Both
+# SequenceMatcher passes can be quadratic in the worst case, and the request runs in a worker
+# thread, so very large notes or conflict blocks fall back to keeping both versions.
 MERGE_BYTE_LIMIT = 2 * 1024 * 1024
 MERGE_LINE_LIMIT = 20000
+MERGE_CONFLICT_CHAR_LIMIT = 100000
+
+# The sync poll asks for a note's version every couple of seconds. Hashing the whole file on
+# every poll made a large note pay for its full size even when nothing changed, so the last
+# stat fingerprint and hash are kept per path; an atomic replace or an external write changes
+# inode, size, mtime_ns or ctime_ns and misses the cache. Bounded because accounts come and go.
+META_CACHE_MAX = 1024
+_meta_cache: dict[str, tuple[tuple[int, int, int, int, int], str]] = {}
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
@@ -302,14 +313,35 @@ def read_note(root: Path, rel_path: str) -> tuple[str, str]:
     return data.decode("utf-8", errors="replace"), hashlib.sha256(data).hexdigest()
 
 
+def _stat_signature(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+
+
 def note_meta(root: Path, rel_path: str) -> dict:
     """Cheap check for “did this note change elsewhere?” without sending the content."""
     path = resolve_safe_path(rel_path, root=root, must_exist=True)
     if not path.is_file():
         raise PathError("Not a note file")
     stat = path.stat()
+    key = str(path)
+    signature = _stat_signature(stat)
+    cached = _meta_cache.get(key)
+    if cached is not None and cached[0] == signature:
+        version = cached[1]
+    else:
+        # One open handle gives a consistent (bytes, stat) pair even if a writer replaces
+        # the path while this read is in progress.
+        with open(path, "rb") as handle:
+            handle_stat = os.fstat(handle.fileno())
+            data = handle.read()
+        signature = _stat_signature(handle_stat)
+        version = hashlib.sha256(data).hexdigest()
+        if key not in _meta_cache and len(_meta_cache) >= META_CACHE_MAX:
+            _meta_cache.pop(next(iter(_meta_cache)))
+        _meta_cache[key] = (signature, version)
+        stat = handle_stat
     return {
-        "version": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "version": version,
         "mtime": int(stat.st_mtime),
         "size": stat.st_size,
     }
@@ -399,28 +431,38 @@ def _changes(base: list[str], other: list[str]) -> list[tuple[int, int, list[str
     return changes
 
 
-def merge_notes(base: str, mine: str, theirs: str) -> str | None:
-    """Line-based three-way merge; None means both sides changed the same lines differently.
+def _apply_changes(base: list[str], start: int, end: int, changes: list[tuple]) -> str:
+    """Apply one side's changes inside base[start:end] and return the resulting text."""
+    out: list[str] = []
+    pos = start
+    for change_start, change_end, text in changes:
+        out.extend(base[pos:change_start])
+        out.extend(text)
+        pos = change_end
+    out.extend(base[pos:end])
+    return "".join(out)
 
-    Edits in different places (the common “laptop edits the top, phone edits the bottom” case),
-    identical edits and deletions merge cleanly. Two devices appending different text at the
-    same spot counts as a conflict, because choosing an order for them would be a guess.
-    Line endings, BOMs and a missing final newline are preserved: everything is compared as
-    lines with their terminators kept.
-    """
-    if max(len(base), len(mine), len(theirs)) > MERGE_BYTE_LIMIT:
-        return None
-    base_lines = base.splitlines(keepends=True)
-    mine_lines = mine.splitlines(keepends=True)
-    theirs_lines = theirs.splitlines(keepends=True)
-    if max(len(base_lines), len(mine_lines), len(theirs_lines)) > MERGE_LINE_LIMIT:
-        return None
 
-    mine_changes = _changes(base_lines, mine_lines)
-    theirs_changes = _changes(base_lines, theirs_lines)
+def _merge_chars(base: str, mine: str, theirs: str) -> str | None:
+    """Character-level three-way merge for one conflicting line block; None means overlap."""
+    if max(len(base), len(mine), len(theirs)) > MERGE_CONFLICT_CHAR_LIMIT:
+        return None
+    merged = _merge_sequences(list(base), list(mine), list(theirs), None)
+    return None if merged is None else "".join(merged)
+
+
+def _merge_sequences(
+    base: list[str],
+    mine: list[str],
+    theirs: list[str],
+    refine: Callable[[str, str, str], str | None] | None,
+) -> list[str] | None:
+    """Three-way merge of token lists; *refine* retries one conflicting block at finer grain."""
+    mine_changes = _changes(base, mine)
+    theirs_changes = _changes(base, theirs)
     merged: list[str] = []
     pos = mi = ti = 0
-    total = len(base_lines)
+    total = len(base)
 
     while pos <= total:
         m_next = mine_changes[mi] if mi < len(mine_changes) else None
@@ -428,9 +470,9 @@ def merge_notes(base: str, mine: str, theirs: str) -> str | None:
 
         starts = [change[0] for change in (m_next, t_next) if change is not None]
         if starts and pos < min(starts):
-            # Copy the base lines both sides left alone.
+            # Copy the base tokens both sides left alone.
             stop = min(starts)
-            merged.extend(base_lines[pos:stop])
+            merged.extend(base[pos:stop])
             pos = stop
             continue
 
@@ -444,19 +486,53 @@ def merge_notes(base: str, mine: str, theirs: str) -> str | None:
                     mi += 1
                     ti += 1
                     continue
+            else:
+                if m_start < t_start:
+                    if m_end <= t_start:
+                        merged.extend(m_text)
+                        pos = m_end
+                        mi += 1
+                        continue
+                elif t_end <= m_start:
+                    merged.extend(t_text)
+                    pos = t_end
+                    ti += 1
+                    continue
+
+            # The two changes overlap in this block. A finer-grained refine pass can still
+            # place both edits; without one (or when it also conflicts) give up.
+            if refine is None:
                 return None
-            if m_start < t_start:
-                if m_end > t_start:
-                    return None
-                merged.extend(m_text)
-                pos = m_end
-                mi += 1
-                continue
-            if t_end > m_start:
+            start = min(m_start, t_start)
+            end = max(m_end, t_end)
+            if start < end:
+                # Pull in every later change that touches the block until the bounds settle.
+                m_stop, t_stop = mi, ti
+                changed = True
+                while changed:
+                    changed = False
+                    while m_stop < len(mine_changes) and mine_changes[m_stop][0] < end:
+                        if mine_changes[m_stop][1] > end:
+                            end = mine_changes[m_stop][1]
+                            changed = True
+                        m_stop += 1
+                    while t_stop < len(theirs_changes) and theirs_changes[t_stop][0] < end:
+                        if theirs_changes[t_stop][1] > end:
+                            end = theirs_changes[t_stop][1]
+                            changed = True
+                        t_stop += 1
+            else:
+                # Two insertions at the same token: refine the empty base with both texts.
+                m_stop, t_stop = mi + 1, ti + 1
+            base_text = "".join(base[start:end])
+            mine_text = _apply_changes(base, start, end, mine_changes[mi:m_stop])
+            theirs_text = _apply_changes(base, start, end, theirs_changes[ti:t_stop])
+            resolved = refine(base_text, mine_text, theirs_text)
+            if resolved is None:
                 return None
-            merged.extend(t_text)
-            pos = t_end
-            ti += 1
+            merged.append(resolved)
+            pos = end
+            mi, ti = m_stop, t_stop
             continue
 
         if m_next is not None:
@@ -470,10 +546,30 @@ def merge_notes(base: str, mine: str, theirs: str) -> str | None:
             ti += 1
             continue
 
-        merged.extend(base_lines[pos:])
+        merged.extend(base[pos:])
         break
 
-    return "".join(merged)
+    return merged
+
+
+def merge_notes(base: str, mine: str, theirs: str) -> str | None:
+    """Three-way merge; None means both sides changed the same characters differently.
+
+    Lines are merged first, so block-level edits stay whole and cheap. When both sides changed
+    the same lines, only that conflicting block is retried character by character, which keeps
+    edits to different sentences of one paragraph together. Identical edits and deletions merge
+    cleanly; two devices inserting different text at the same spot still conflict. Line endings,
+    BOMs and a missing final newline are preserved by the line pass.
+    """
+    if max(len(base), len(mine), len(theirs)) > MERGE_BYTE_LIMIT:
+        return None
+    base_lines = base.splitlines(keepends=True)
+    mine_lines = mine.splitlines(keepends=True)
+    theirs_lines = theirs.splitlines(keepends=True)
+    if max(len(base_lines), len(mine_lines), len(theirs_lines)) > MERGE_LINE_LIMIT:
+        return None
+    merged = _merge_sequences(base_lines, mine_lines, theirs_lines, _merge_chars)
+    return None if merged is None else "".join(merged)
 
 
 def _conflict_name(name: str, stamp: str, counter: int) -> str:

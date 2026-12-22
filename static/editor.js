@@ -552,6 +552,95 @@ function normaliseMarkdown(markdown) {
 }
 
 /**
+ * Plain text plus the ProseMirror position each run starts at, with one `\n` between blocks.
+ * Used to carry a cursor across a full Markdown re-parse when remote changes are applied.
+ */
+function plainTextMap(doc) {
+  let text = "";
+  const segments = [];
+  const visit = (node, pos) => {
+    if (node.isTextblock) {
+      if (segments.length > 0) text += "\n";
+      node.forEach((child, offset) => {
+        const childPos = pos + 1 + offset;
+        if (child.isText) {
+          const start = text.length;
+          text += child.text;
+          segments.push({ start, end: text.length, pos: childPos });
+        } else if (child.type.name === "hardBreak") {
+          const start = text.length;
+          text += "\n";
+          segments.push({ start, end: text.length, pos: childPos });
+        }
+      });
+      return;
+    }
+    if (node.isLeaf) return;
+    node.forEach((child, offset) => visit(child, pos + 1 + offset));
+  };
+  doc.forEach((child, offset) => visit(child, offset));
+  return { text, segments };
+}
+
+function offsetAtPosition(map, pos) {
+  let after = 0;
+  for (const segment of map.segments) {
+    const length = segment.end - segment.start;
+    if (pos >= segment.pos && pos <= segment.pos + length) {
+      return segment.start + (pos - segment.pos);
+    }
+    if (segment.pos + length < pos) after = segment.end;
+  }
+  return after;
+}
+
+function positionAtOffset(map, offset) {
+  const target = Math.max(0, Math.min(offset, map.text.length));
+  for (const segment of map.segments) {
+    if (target >= segment.start && target <= segment.end) {
+      return segment.pos + (target - segment.start);
+    }
+    if (target < segment.start) return segment.pos;
+  }
+  const last = map.segments[map.segments.length - 1];
+  return last ? last.pos + (last.end - last.start) : 1;
+}
+
+/** Move a text offset from the old document to the same context in the new one. */
+function remapOffset(oldText, newText, offset) {
+  const caret = Math.max(0, Math.min(offset, oldText.length));
+  if (oldText === newText) return caret;
+  const limit = Math.min(oldText.length, newText.length);
+  let prefix = 0;
+  while (prefix < limit && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) prefix++;
+  let suffix = 0;
+  while (
+    suffix < limit - prefix &&
+    oldText.charCodeAt(oldText.length - 1 - suffix) === newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  if (caret <= prefix) return caret;
+  if (caret >= oldText.length - suffix) return newText.length - (oldText.length - caret);
+  // The caret sits inside the edited span: anchor it on the nearest unchanged text around it.
+  const before = oldText.slice(Math.max(0, caret - 32), caret);
+  const after = oldText.slice(caret, caret + 32);
+  if (before && after) {
+    const index = newText.indexOf(before + after, Math.max(0, prefix - before.length));
+    if (index >= 0) return index + before.length;
+  }
+  if (before) {
+    const index = newText.indexOf(before, Math.max(0, prefix - before.length));
+    if (index >= 0) return index + before.length;
+  }
+  if (after) {
+    const index = newText.indexOf(after, Math.max(0, prefix - after.length));
+    if (index >= 0) return index;
+  }
+  return Math.min(prefix, newText.length);
+}
+
+/**
  * @param {object} options
  * @param {HTMLElement} options.element container element
  * @param {(markdown: string) => void} [options.onChange] called on every content change (programmatic loads excluded)
@@ -876,8 +965,18 @@ export function createEditor({
   document.addEventListener("mousedown", handleDocumentMouseDown);
 
   const setMarkdown = (markdown, { restoreSelection = false } = {}) => {
-    // Reloading a note whose text was merged elsewhere should not send the caret home.
-    const anchor = restoreSelection ? editor.state.selection.from : null;
+    // Reloading a note whose text changed elsewhere should keep the caret on the same words,
+    // not at the same numeric offset: text inserted before the caret would shift it.
+    let snapshot = null;
+    if (restoreSelection) {
+      const map = plainTextMap(editor.state.doc);
+      const { from, to } = editor.state.selection;
+      snapshot = {
+        text: map.text,
+        from: offsetAtPosition(map, from),
+        to: offsetAtPosition(map, to),
+      };
+    }
     applyingExternal = true;
     try {
       if (markdown && markdown.trim()) {
@@ -889,8 +988,17 @@ export function createEditor({
     } finally {
       applyingExternal = false;
     }
-    if (anchor !== null) {
-      editor.commands.setTextSelection(Math.min(anchor, editor.state.doc.content.size));
+    if (snapshot) {
+      const map = plainTextMap(editor.state.doc);
+      const last = Math.max(1, editor.state.doc.content.size - 1);
+      const clamp = (value) => Math.max(1, Math.min(value, last));
+      const from = clamp(positionAtOffset(map, remapOffset(snapshot.text, map.text, snapshot.from)));
+      const to = clamp(positionAtOffset(map, remapOffset(snapshot.text, map.text, snapshot.to)));
+      try {
+        editor.commands.setTextSelection({ from: Math.min(from, to), to: Math.max(from, to) });
+      } catch (error) {
+        /* A structural change can make the old position invalid; leaving the default is safe. */
+      }
     }
     closeMenu();
   };

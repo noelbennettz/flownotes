@@ -22,6 +22,10 @@ import { LOCALES, getLocale, initI18n, localeInfo, setLocale, t } from "./i18n.j
 const SAVE_DELAY = 600;
 const DRAFT_DELAY = 400;
 const SEARCH_DELAY = 150;
+const SYNC_POLL_INTERVAL = 2500;
+const TREE_POLL_INTERVAL = 5000;
+const META_CHECK_INTERVAL = 1500;
+const SYNC_NOTICE_GAP = 12000;
 const MOBILE_QUERY = "(max-width: 900px)";
 
 const STATUS_KEYS = {
@@ -103,6 +107,15 @@ const state = {
 };
 
 let currentStatus = "saved";
+let lastSyncNotice = 0;
+
+/** Background sync notices are throttled so two people editing continuously do not toast per save. */
+function showSyncNotice(key, params) {
+  const now = Date.now();
+  if (now - lastSyncNotice < SYNC_NOTICE_GAP) return;
+  lastSyncNotice = now;
+  showSnackbar(t(key, params));
+}
 
 initI18n();
 applyTheme(storedTheme());
@@ -397,6 +410,28 @@ async function flushSave() {
  */
 function applySaveResult(path, sent, data) {
   const copy = data.conflict_copy;
+  const serverText = typeof data.content === "string" ? data.content : null;
+  if (copy && !data.missing && state.pendingMarkdown === sent) {
+    // A true same-character overlap: stay in this note on the server's version and offer the
+    // copy holding this device's text, instead of silently moving one reader to another file.
+    state.version = data.version ?? state.version;
+    state.baseMarkdown = serverText ?? sent;
+    state.pendingMarkdown = serverText ?? sent;
+    state.pendingWrite = null;
+    state.dirty = false;
+    setStatus("saved");
+    clearDraft(path);
+    if (serverText !== null && serverText !== sent) {
+      editor?.setMarkdown(serverText, { restoreSelection: true });
+    }
+    void refreshTree().catch(() => {});
+    showSnackbar(t("toast.keptBoth", { path: copy }), {
+      actionLabel: t("toast.openCopy"),
+      onAction: () => void openNote(copy),
+      timeout: 12000,
+    });
+    return;
+  }
   if (data.missing || copy) {
     // Follow this device's text to the note that now holds it, so the editor and the file stay
     // in sync; the original keeps whatever the other device saved.
@@ -454,7 +489,7 @@ function applySaveResult(path, sent, data) {
   if (mergedText !== sent && editor) {
     editor.setMarkdown(mergedText, { restoreSelection: true });
   }
-  if (data.merged) showSnackbar(t("toast.merged"));
+  if (data.merged) showSyncNotice("toast.merged");
 }
 
 /** Coming back to the tab: pick up edits saved elsewhere while this note was idle. */
@@ -486,7 +521,7 @@ async function confirmPendingWrite(path) {
     setStatus("saved");
     if (stored !== pending.content) {
       editor?.setMarkdown(stored, { restoreSelection: true });
-      showSnackbar(t("toast.merged"));
+      showSyncNotice("toast.merged");
     }
     return true;
   } catch (error) {
@@ -511,7 +546,7 @@ async function syncOpenNote() {
   }
 
   if (state.dirty) return;
-  if (Date.now() - lastMetaCheck < 3000) return;
+  if (Date.now() - lastMetaCheck < META_CHECK_INTERVAL) return;
   lastMetaCheck = Date.now();
   try {
     const meta = await apiJson(`/api/note/meta?path=${encodeURIComponent(path)}`);
@@ -525,7 +560,7 @@ async function syncOpenNote() {
     state.pendingMarkdown = null;
     view.setMarkdown(data.content || "", { restoreSelection: true });
     setStatus("saved");
-    showSnackbar(t("toast.reloadedFromServer"));
+    showSyncNotice("toast.reloadedFromServer");
   } catch (error) {
     if (error.status !== 404) return;
     // Deleted or renamed elsewhere: clear the stale note instead of silently saving into nothing.
@@ -538,6 +573,47 @@ async function syncOpenNote() {
     localStorage.removeItem(scopedKey("last-note"));
     showSnackbar(t("toast.noteGone"));
     await refreshTree().catch(() => {});
+  }
+}
+
+/* ---------- Foreground sync polling ---------- */
+
+let syncPollTimer = null;
+let syncPollBusy = false;
+let lastTreePoll = 0;
+
+function stopSyncPolling() {
+  if (syncPollTimer !== null) {
+    window.clearInterval(syncPollTimer);
+    syncPollTimer = null;
+  }
+}
+
+function startSyncPolling() {
+  if (syncPollTimer !== null) return;
+  if (document.visibilityState !== "visible" || currentView() !== "notes") return;
+  syncPollTimer = window.setInterval(() => void pollRemoteChanges(), SYNC_POLL_INTERVAL);
+}
+
+function treeIsBusy() {
+  if (dragState) return true;
+  return Boolean(document.querySelector(".dialog-scrim:not([hidden])"));
+}
+
+async function pollRemoteChanges() {
+  if (syncPollBusy || document.visibilityState !== "visible" || currentView() !== "notes") return;
+  syncPollBusy = true;
+  try {
+    await syncOpenNote();
+    const now = Date.now();
+    if (now - lastTreePoll >= TREE_POLL_INTERVAL && !treeIsBusy()) {
+      lastTreePoll = now;
+      await refreshTree();
+    }
+  } catch (error) {
+    /* Offline or navigating away: the next tick retries. */
+  } finally {
+    syncPollBusy = false;
   }
 }
 
@@ -1580,10 +1656,18 @@ document.addEventListener("localechange", relocalize);
 
 window.addEventListener("pagehide", flushOnLeave);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flushOnLeave();
-  else void syncOpenNote();
+  if (document.visibilityState === "hidden") {
+    stopSyncPolling();
+    flushOnLeave();
+  } else {
+    startSyncPolling();
+    void syncOpenNote();
+  }
 });
-window.addEventListener("focus", () => void syncOpenNote());
+window.addEventListener("focus", () => {
+  startSyncPolling();
+  void syncOpenNote();
+});
 
 /**
  * A page restored from the back/forward cache keeps the DOM it had when it was left, and that
@@ -1596,7 +1680,10 @@ window.addEventListener("pageshow", (event) => {
   if (!event.persisted) return;
   if (document.documentElement.dataset.view === currentView()) {
     // Same view, but the note may have been edited elsewhere while this page was frozen.
-    if (currentView() === "notes") void syncOpenNote();
+    if (currentView() === "notes") {
+      startSyncPolling();
+      void syncOpenNote();
+    }
     return;
   }
   void showView();
@@ -1617,11 +1704,13 @@ async function showView() {
   document.documentElement.dataset.view = view;
   applyDocumentTitle();
   if (view === "settings") {
+    stopSyncPolling();
     settingsModule ??= import("./settings.js");
     const module = await settingsModule;
     await module.initSettings();
     return;
   }
+  startSyncPolling();
   void initNotes();
 }
 
@@ -1712,6 +1801,7 @@ async function startNotes() {
   }
   // A restored note deep in the tree may be below the fold of the drawer.
   els.tree.querySelector(".tree-row.is-active")?.scrollIntoView({ block: "nearest" });
+  startSyncPolling();
 }
 
 async function init() {

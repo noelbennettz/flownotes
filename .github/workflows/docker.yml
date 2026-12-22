@@ -141,6 +141,7 @@ jobs:
       - name: Behaviour
         run: |
           python3 tests/verify.py
+          python3 tests/merge_check.py
           python3 tests/link_check.py
           python3 tests/trash_check.py
           python3 tests/ops_check.py

@@ -457,6 +457,85 @@ def main():
         )
         check("saved text reads back", data["content"] == "# New\nedited\n", repr(data["content"]))
 
+        # Two devices editing different sentences of one paragraph: the API merges both.
+        base_text = "# Shared\n\nFirst sentence. Second sentence.\n"
+        status, data, _ = client.json(
+            "POST", "/api/note", {"path": "proj/shared.md", "content": base_text}
+        )
+        base_version = data["version"]
+        status, data, _ = client.json(
+            "PUT",
+            "/api/note",
+            {
+                "path": "proj/shared.md",
+                "content": "# Shared\n\nOne sentence. Second sentence.\n",
+                "base_version": base_version,
+                "base_content": base_text,
+            },
+        )
+        check("device A saves its sentence in the shared paragraph", status == 200, str(data))
+        status, data, _ = client.json(
+            "PUT",
+            "/api/note",
+            {
+                "path": "proj/shared.md",
+                "content": "# Shared\n\nFirst sentence. Two sentence.\n",
+                "base_version": base_version,
+                "base_content": base_text,
+            },
+        )
+        check(
+            "device B's same-paragraph edit merges instead of copying",
+            status == 200
+            and data.get("merged") is True
+            and data.get("content") == "# Shared\n\nOne sentence. Two sentence.\n",
+            str(data),
+        )
+        status, merged_note, _ = client.json(
+            "GET", "/api/note?path=" + urllib.parse.quote("proj/shared.md")
+        )
+        check(
+            "both sentence edits are in the file",
+            merged_note["content"] == "# Shared\n\nOne sentence. Two sentence.\n",
+            repr(merged_note["content"]),
+        )
+        # True same-character overlap still keeps both copies.
+        base_version = merged_note["version"]
+        base_text = merged_note["content"]
+        status, first_save, _ = client.json(
+            "PUT",
+            "/api/note",
+            {
+                "path": "proj/shared.md",
+                "content": "# Shared\n\nOne sentence. Two sentence!\n",
+                "base_version": base_version,
+                "base_content": base_text,
+            },
+        )
+        check("the first overlapping save lands", status == 200, str(first_save))
+        status, data, _ = client.json(
+            "PUT",
+            "/api/note",
+            {
+                "path": "proj/shared.md",
+                "content": "# Shared\n\nOne sentence. Two sentence?\n",
+                "base_version": base_version,
+                "base_content": base_text,
+            },
+        )
+        check(
+            "an overlapping same-character edit keeps a conflict copy",
+            status == 200 and data.get("conflict_copy", "").startswith("proj/shared (conflict"),
+            str(data),
+        )
+        check(
+            "a conflict response carries the server text for the original",
+            status == 200
+            and data.get("content") == "# Shared\n\nOne sentence. Two sentence!\n"
+            and data.get("version") == first_save.get("version"),
+            str(data),
+        )
+
         status, data, _ = client.json("GET", "/api/search?q=edited")
         check(
             "search finds the new text",

@@ -1406,9 +1406,9 @@ def api_update_note(payload: NotePayload, user: users.User = Depends(require_use
     if result.get("conflict_copy"):
         response["conflict_copy"] = result["conflict_copy"]
         response["conflict_copy_version"] = result["conflict_copy_version"]
-    if result["merged"] or result.get("missing"):
-        # The editor has to show the merged text (or move to the kept copy); a plain save
-        # already knows its own content, so it is not echoed back.
+    if result["merged"] or result.get("missing") or result.get("conflict_copy"):
+        # The editor has to show the merged text, the server's version kept in the original,
+        # or move to the kept copy; a plain save already knows its own content.
         response["content"] = result["content"]
     return response
 

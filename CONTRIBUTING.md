@@ -56,6 +56,7 @@ actionlint .github/workflows/*.yml          # if installed
 pip install -r requirements-dev.txt
 python3 scripts/dump-openapi.py --check
 python3 tests/verify.py                     # starts its own server; no browser needed
+python3 tests/merge_check.py
 python3 tests/link_check.py
 python3 tests/trash_check.py
 python3 tests/ops_check.py
@@ -68,7 +69,7 @@ grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/se
 ```
 
 The browser-driven checks (`link_ui.py`, `trash_ui.py`, `search.py`, `draft_ui.py`,
-`quota_ui.py`, `ui_check.py`) need `google-chrome` on `PATH` and are meant for a local run;
+`quota_ui.py`, `sync_ui.py`, `ui_check.py`) need `google-chrome` on `PATH` and are meant for a local run;
 they skip with a message when it is absent. `tests/README.md` lists them all.
 
 The grep must print nothing: the app has to stay fully offline. (The two filtered

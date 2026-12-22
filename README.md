@@ -61,6 +61,11 @@ Node is needed only when you change the editor dependencies; the built bundle is
 - **Search.** SQLite FTS5 with highlighted excerpts, and a substring fallback so CJK queries match.
 - **Editor.** Tiptap with Markdown round-tripping: tables, task lists, highlighted code, a `/` menu,
   input rules, pasted screenshots, autosave and a browser-side draft when a save cannot land.
+- **Multi-device editing.** Several devices on one account can keep the same note open: a visible
+  tab polls every few seconds for note and sidebar changes, and saving merges both sides on the
+  server — lines first, then characters inside a conflicting block. Only a true same-character
+  overlap keeps both texts as a `(conflict …)` copy. There is no character-by-character streaming,
+  presence or cursor sharing.
 - **Accounts.** Administrators create, disable and delete accounts, reset passwords, set upload
   limits, and revoke every session of an account at once.
 - **Trash.** Deleted notes and folders go to a per-account trash with a retention period; the

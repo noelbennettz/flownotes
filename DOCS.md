@@ -281,22 +281,28 @@ rewrite the links if that matters for your deployment.
 
 ### Saving and concurrent edits
 
-Flow Notes is not a collaborative editor. One account can be signed in on several devices, but
-there is no live sync, no presence and no cursor sharing, and editing one note from two devices at
-the same time is not supported: the saves race, and the versioning below decides which text
-survives.
+Several devices can keep one note open at the same time. While the page is visible it polls
+`GET /api/note/meta` about every 2.5 seconds and `GET /api/tree` about every 5 seconds; hidden
+tabs stop polling, and coming back to the tab checks once more. The meta route caches the last
+version per stat fingerprint, so an unchanged large note costs one stat instead of a full read
+and hash. An unchanged tree answers `304`, so a quiet poll costs only the directory check. When
+another device saved the open note, a clean editor loads the new text and keeps the caret on the
+same words; a dirty editor keeps typing and lets its next save merge. There is no live typing,
+presence or cursor sharing: changes appear on the next save and poll.
 
 `GET /api/note` returns a content-hash `version`. The browser sends it back as `base_version`
 together with the text it last saw as `base_content`; the server hashes `base_content` to verify
 the base and writes under the write lock. If the file changed in the meantime — another device,
 another tab, an SSH edit the index picked up, or a note that was renamed or deleted — the server
-merges base, stored text and incoming text line by line. Edits in different places are combined and
-the merged text is written; the next save on either side continues from the merged file. Two
-devices changing the same lines cannot be merged, so the note keeps the text that was on disk and
-the incoming text is saved next to it as `Name (conflict YYYY-MM-DD HH-MM-SS).md`. Both notes appear
-in the tree, search and export. The same copy is made when the note was renamed or deleted before
-the save landed, or when the base cannot be verified, because merging on an unverified base would
-be a guess.
+merges base, stored text and incoming text. Different lines merge first; when both sides changed
+the same lines, that block is merged character by character, so two people editing different
+sentences of one paragraph still combine into one text. The merged text is written and the next
+save on either side continues from it. A true overlap on the same characters cannot be merged, so
+the original keeps the text that was on disk and the incoming text is saved next to it as
+`Name (conflict YYYY-MM-DD HH-MM-SS).md`. Both notes appear in the tree, search and export; the
+browser stays in the original note with the other device's text and offers the copy in a snackbar.
+The same copy is made when the note was renamed or deleted before the save landed, or when the
+base cannot be verified, because merging on an unverified base would be a guess.
 
 A save without `base_content` — older clients, API calls, and the tab-close keepalive, whose 64 KiB
 body limit cannot carry a second copy of the text — gets `409` with the current version in
@@ -304,9 +310,8 @@ body limit cannot carry a second copy of the text — gets `409` with the curren
 top of it. The response also carries `sent_version`, the hash of the submitted text, so a client
 that kept typing while the save was in flight uses it as the next `base_version` and those
 keystrokes are merged instead of overwriting. Omitting `base_version` forces the write; the browser
-no longer does that. Returning to a tab also re-checks `/api/note/meta`, so an idle note picks up
-edits made elsewhere, and a note that was renamed or deleted elsewhere is cleared instead of being
-saved into nothing — unless there were unsaved edits, which become a conflict copy.
+no longer does that. A note that was renamed or deleted elsewhere is cleared instead of being saved
+into nothing — unless there were unsaved edits, which become a conflict copy.
 
 **Sign out everywhere** in Settings calls `/api/me/logout-all`, which bumps `token_version` and ends
 every session of the account.
@@ -512,7 +517,7 @@ default bridge, `172.18.0.1` for a compose network), not from `127.0.0.1`; check
 | Searching a Chinese word finds nothing | FTS tokenises whole CJK runs and the `LIKE` fallback runs only when FTS returns nothing. Try a shorter prefix. |
 | Upload rejected with `415` | Only PNG, JPEG, GIF, WebP and AVIF are accepted. |
 | Images `403` | You are signed in as another account; only the owner or an administrator may read them. |
-| A note appeared as `Name (conflict …).md` | Two saves touched the same lines. The original keeps the text that was on disk, the copy holds the other text; merge them by hand and delete the copy. |
+| A note appeared as `Name (conflict …).md` | Two saves changed the same characters. The original keeps the text that was already on disk, the copy holds the other text; the browser offers the copy in a snackbar, and you can merge them by hand and delete the copy. |
 | `/setup` is gone | At least one account exists. Use `/login`, or `python -m app.cli passwd` for a reset. |
 | Everything looks unstyled | `static/vendor/app.css` or the route is blocked by a proxy; check the browser console rather than the app logs. |
 
