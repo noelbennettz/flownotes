@@ -53,7 +53,8 @@ def main():
     notes = DATA / "notes" / "admin"
     (notes / "sub").mkdir(parents=True)
     (notes / "links.md").write_text(
-        "# A\n\n[to b](sub/b.md) and [web](https://example.com).\n", encoding="utf-8"
+        "# A\n\n[to b](sub/b.md) and [gone](sub/missing.md) and [web](https://example.com).\n",
+        encoding="utf-8",
     )
     (notes / "sub" / "b.md").write_text("# B\n\nsecond note.\n", encoding="utf-8")
 
@@ -210,6 +211,95 @@ def main():
                 " && (a.getAttribute('rel') || '').includes('noopener'); })()"
             ),
         )
+        link_states = json.loads(
+            cdp.eval(
+                "JSON.stringify((() => {"
+                " const ok = document.querySelector('.tiptap a[href=\"sub/b.md\"]');"
+                " const missing = document.querySelector('.tiptap a[href=\"sub/missing.md\"]');"
+                " const read = (a) => { const s = getComputedStyle(a);"
+                "  const mark = a.querySelector('.note-link');"
+                "  return { color: s.color, decoration: s.textDecorationLine,"
+                "    state: mark && mark.dataset.linkState, title: (mark && mark.title) || '' }; };"
+                " return { ok: read(ok), missing: read(missing) };"
+                "})())"
+            )
+        )
+
+        def rgb(value):
+            return [
+                int(part) for part in value[value.index("(") + 1 : value.index(")")].split(",")[:3]
+            ]
+
+        ok_rgb = rgb(link_states["ok"]["color"])
+        missing_rgb = rgb(link_states["missing"]["color"])
+        check(
+            "an existing note link is blue and underlined",
+            ok_rgb[2] > ok_rgb[0]
+            and ok_rgb[2] > ok_rgb[1]
+            and "underline" in link_states["ok"]["decoration"]
+            and link_states["ok"]["state"] == "ok",
+            str(link_states["ok"]),
+        )
+        check(
+            "a missing note link is red and still underlined",
+            missing_rgb[0] > missing_rgb[1]
+            and missing_rgb[0] > missing_rgb[2]
+            and "underline" in link_states["missing"]["decoration"]
+            and link_states["missing"]["state"] == "missing",
+            str(link_states["missing"]),
+        )
+        check(
+            "note link hover hints name the destination",
+            "sub/b.md" in link_states["ok"]["title"]
+            and "sub/missing.md" in link_states["missing"]["title"],
+            str(link_states),
+        )
+
+        # Hovering the missing link shows the tooltip and leaving hides it.
+        missing_rect = json.loads(
+            cdp.eval(
+                "JSON.stringify((() => {"
+                " const r = document.querySelector('.tiptap a[href=\"sub/missing.md\"]')"
+                "   .getBoundingClientRect();"
+                " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })())"
+            )
+        )
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": missing_rect["x"], "y": missing_rect["y"]},
+        )
+        check(
+            "hovering a missing note link shows its tooltip",
+            wait_until(
+                lambda: not cdp.eval("document.getElementById('link-tooltip').hidden")
+                and "sub/missing.md"
+                in cdp.eval("document.getElementById('link-tooltip').textContent"),
+                4,
+            ),
+            cdp.eval(
+                "JSON.stringify({ hidden: document.getElementById('link-tooltip').hidden,"
+                " text: document.getElementById('link-tooltip').textContent })"
+            ),
+        )
+        cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 8, "y": 8})
+        check(
+            "leaving the link hides its tooltip",
+            wait_until(lambda: cdp.eval("document.getElementById('link-tooltip').hidden"), 4),
+        )
+
+        # Clicking a missing note link must stay put and explain why.
+        click_element('.tiptap a[href="sub/missing.md"]')
+        time.sleep(0.3)
+        check(
+            "clicking a missing note link does not navigate away",
+            "note=links.md" in cdp.eval("location.search"),
+            cdp.eval("location.search"),
+        )
+        check(
+            "clicking a missing note link shows a notice",
+            not cdp.eval("document.getElementById('snackbar').hidden")
+            and "sub/missing.md" in cdp.eval("document.getElementById('snackbar').textContent"),
+        )
         click_element('.tiptap a[href="sub/b.md"]')
         ok = wait_until(lambda: "note=sub%2Fb.md" in cdp.eval("location.search"), 8)
         check("clicking a note link switches the open note", ok, cdp.eval("location.search"))
@@ -278,6 +368,24 @@ def main():
         fill_link_dialog("nothing", "")
         time.sleep(0.5)
         check("an empty destination writes nothing", "nothing" not in read("links.md"))
+
+        # 5. Creating the missing target turns the red link blue without reopening the note.
+        open_note("links.md")
+        api.request("POST", "/api/note", {"path": "sub/missing.md", "content": "# Now here\n"})
+        check(
+            "a created target refreshes an existing link's state",
+            wait_until(
+                lambda: cdp.eval(
+                    "document.querySelector('.tiptap a[href=\"sub/missing.md\"] .note-link')"
+                    "?.dataset.linkState === 'ok'"
+                ),
+                10,
+            ),
+            cdp.eval(
+                "document.querySelector('.tiptap a[href=\"sub/missing.md\"] .note-link')"
+                "?.className || 'no link'"
+            ),
+        )
     finally:
         if chrome is not None:
             chrome.send_signal(signal.SIGTERM)

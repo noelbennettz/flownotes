@@ -60,7 +60,9 @@ Node is needed only when you change the editor dependencies; the built bundle is
   editor; the tree and the index catch up on their own.
 - **Search.** SQLite FTS5 with highlighted excerpts, and a substring fallback so CJK queries match.
 - **Editor.** Tiptap with Markdown round-tripping: tables, task lists, highlighted code, a `/` menu,
-  input rules, pasted screenshots, autosave and a browser-side draft when a save cannot land.
+  input rules, pasted screenshots, autosave and a browser-side draft when a save cannot land. A
+  collapsible outline built from the Markdown headings sits behind the button left of the note
+  name; links to other notes open in place and stand out in blue, or red when the target is missing.
 - **Multi-device editing.** Several devices on one account can keep the same note open: a visible
   tab polls every few seconds for note and sidebar changes, and saving merges both sides on the
   server — lines first, then characters inside a conflicting block. Only a true same-character

@@ -21,7 +21,8 @@ python tests/table_corpus.py  # 20 table cases, each edited and saved twice
 The browser-heavy ones are slower and are meant for a local run (CI runs the fast set):
 
 ```bash
-python tests/link_ui.py       # note-link navigation, /link, Ctrl+Shift+K, typing after a link
+python tests/link_ui.py       # note links, red missing targets, hover hint, /link, shortcut
+python tests/outline_ui.py    # outline toggle, heading jump, live updates, empty state, i18n
 python tests/trash_ui.py      # sidebar entry, Undo snackbar, restore/delete, admin retention
 python tests/search.py        # page size, Load more, a new query resetting the list
 python tests/draft_ui.py      # a blocked save leaves a draft: restore, discard, clear on save

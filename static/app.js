@@ -52,6 +52,11 @@ const els = {
   scrim: document.getElementById("drawer-scrim"),
   tree: document.getElementById("tree"),
   breadcrumb: document.getElementById("breadcrumb"),
+  outlineButton: document.getElementById("btn-outline"),
+  outlinePanel: document.getElementById("outline-panel"),
+  outlineList: document.getElementById("outline-list"),
+  outlineEmpty: document.getElementById("outline-empty"),
+  outlineClose: document.getElementById("btn-outline-close"),
   status: document.getElementById("save-status"),
   canvas: document.getElementById("canvas"),
   editorHost: document.getElementById("editor"),
@@ -104,6 +109,12 @@ const state = {
   // reaches a node: treeIndex is the data, nodeElements the rendered wrapper (if any).
   treeIndex: new Map(),
   nodeElements: new Map(),
+  outlineOpen: false,
+  outlineHeadings: [],
+  outlineSignature: null,
+  outlineJumpAt: 0,
+  outlineActiveIndex: -1,
+  outlineHeadingEls: [],
 };
 
 let currentStatus = "saved";
@@ -257,17 +268,20 @@ function applyDocumentTitle() {
 let editor = null;
 
 /**
- * A `.md` link opens as a note when it names one in this account; everything else is a web
- * link. A relative href is resolved against the open note's folder, a leading `/` from the
- * account root, so a note that links to its sibling keeps working when the folder is moved.
+ * The account-relative note path a Markdown href points at, whether or not that note exists.
+ * A `.md` link is resolved against the open note's folder (a leading `/` starts at the account
+ * root); web URLs and other relative links return null and keep their normal browser meaning.
  */
-function resolveNoteLink(href) {
-  const clean = href.split("#")[0].split("?")[0];
+function resolveNotePath(href) {
+  const raw = String(href || "").trim();
+  if (!raw) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw) || raw.startsWith("//")) return null;
+  const clean = raw.split("#")[0].split("?")[0];
   if (!clean || !clean.toLowerCase().endsWith(".md")) return null;
   let decoded = clean;
   try {
     decoded = decodeURIComponent(clean);
-  } catch {
+  } catch (error) {
     return null;
   }
   const parts = decoded.startsWith("/")
@@ -277,11 +291,17 @@ function resolveNoteLink(href) {
       : [];
   for (const segment of decoded.replace(/^\/+/, "").split("/")) {
     if (!segment || segment === ".") continue;
-    if (segment === "..") parts.pop();
-    else parts.push(segment);
+    if (segment === "..") {
+      if (parts.length) parts.pop();
+    } else {
+      parts.push(segment);
+    }
   }
-  const path = parts.join("/");
-  return state.treeIndex.get(path)?.type === "file" ? path : null;
+  return parts.length ? parts.join("/") : null;
+}
+
+function noteExists(path) {
+  return state.treeIndex.get(path)?.type === "file";
 }
 
 async function ensureEditor() {
@@ -295,6 +315,7 @@ async function ensureEditor() {
       setStatus("dirty");
       scheduleDraft();
       scheduleSave();
+      scheduleOutlineRefresh();
     },
     onUpload: (phase, message) => {
       if (phase === "start") setStatus("saving", t("status.saving"));
@@ -305,11 +326,25 @@ async function ensureEditor() {
         showSnackbar(message || t("toast.imageUploadFailed"));
       }
     },
+    // Programmatic loads (open, remote reload, reset) report fresh headings here. While the
+    // panel is closed there is no reason to build its DOM at all; setOutlineOpen() refreshes it.
+    onOutlineChange: (headings) => {
+      if (state.outlineOpen) renderOutline(headings);
+    },
     onRequestLink: ({ text }) => askLink({ text }),
+    resolveLink: (href) => {
+      const path = resolveNotePath(href);
+      if (!path) return { kind: "external" };
+      return { kind: noteExists(path) ? "note" : "missing", path };
+    },
     onLinkClick: (href) => {
-      const target = resolveNoteLink(href);
+      const target = resolveNotePath(href);
       if (target) {
-        void openNote(target);
+        if (noteExists(target)) {
+          void openNote(target);
+        } else {
+          showSnackbar(t("link.missingTooltip", { path: target }));
+        }
         return true;
       }
       if (/^(?:https?:|mailto:)/i.test(href)) {
@@ -791,6 +826,8 @@ async function refreshTree() {
   state.tree = Array.isArray(data.tree) ? data.tree : [];
   renderTree();
   highlightCurrent();
+  // A renamed, created or deleted note changes which links point at a live target.
+  editor?.refreshLinks();
 }
 
 function persistExpanded() {
@@ -826,6 +863,132 @@ function renderBreadcrumb(path) {
   });
 }
 
+/* ---------- Document outline ---------- */
+
+let outlineRefreshTimer = null;
+
+/** DOM headings in document order, matching getHeadings(); cached between document edits. */
+function outlineHeadingElements() {
+  const cached = state.outlineHeadingEls;
+  if (cached.length && cached[0].isConnected && cached[cached.length - 1].isConnected) {
+    return cached;
+  }
+  const headings = [...els.editorHost.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter((heading) =>
+    heading.textContent.trim(),
+  );
+  state.outlineHeadingEls = headings;
+  return headings;
+}
+
+function markOutlineActive(index) {
+  const items = els.outlineList.querySelectorAll(".outline__item");
+  if (state.outlineActiveIndex !== index) {
+    const previous = items[state.outlineActiveIndex];
+    if (previous) {
+      previous.classList.remove("is-active");
+      previous.removeAttribute("aria-current");
+    }
+    const next = items[index];
+    if (next) {
+      next.classList.add("is-active");
+      next.setAttribute("aria-current", "location");
+    }
+    state.outlineActiveIndex = index;
+  }
+  const active = items[index];
+  if (!active || !state.outlineOpen) return;
+  const box = els.outlineList.getBoundingClientRect();
+  const rect = active.getBoundingClientRect();
+  if (rect.top < box.top) els.outlineList.scrollTop -= box.top - rect.top;
+  else if (rect.bottom > box.bottom) els.outlineList.scrollTop += rect.bottom - box.bottom;
+}
+
+function updateOutlineActive() {
+  const items = els.outlineList.querySelectorAll(".outline__item");
+  if (!items.length) return;
+  // A click sets the active row itself; the scroll it causes must not immediately undo that
+  // (a short note cannot always scroll the chosen heading all the way to the top).
+  if (Date.now() - state.outlineJumpAt < 400) return;
+  const headings = outlineHeadingElements();
+  if (!headings.length) return;
+  const threshold = els.canvas.getBoundingClientRect().top + 96;
+  let low = 0;
+  let high = headings.length - 1;
+  let active = 0;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (headings[middle].getBoundingClientRect().top <= threshold) {
+      active = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  markOutlineActive(Math.min(active, items.length - 1));
+}
+
+function renderOutline(headings = []) {
+  state.outlineHeadings = Array.isArray(headings) ? headings : [];
+  const signature = state.outlineHeadings.map((heading) => `${heading.level}:${heading.text}`).join("\n");
+  if (signature !== state.outlineSignature) {
+    state.outlineSignature = signature;
+    state.outlineActiveIndex = -1;
+    const minLevel = state.outlineHeadings.length
+      ? Math.min(...state.outlineHeadings.map((heading) => Math.max(1, heading.level || 1)))
+      : 1;
+    const fragment = document.createDocumentFragment();
+    state.outlineHeadings.forEach((heading, index) => {
+      const level = Math.max(1, heading.level || 1);
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "outline__item";
+      item.dataset.index = String(index);
+      item.dataset.level = String(level);
+      item.style.paddingInlineStart = `${12 + (level - minLevel) * 14}px`;
+      item.textContent = heading.text;
+      item.title = heading.text;
+      fragment.append(item);
+    });
+    els.outlineList.replaceChildren(fragment);
+  }
+  state.outlineHeadingEls = [];
+  const empty = state.outlineHeadings.length === 0;
+  els.outlineEmpty.hidden = !empty;
+  els.outlineList.hidden = empty;
+  if (!empty) updateOutlineActive();
+}
+
+/** Coalesce outline updates while typing; changing a heading text updates it after the pause. */
+function scheduleOutlineRefresh() {
+  if (!state.outlineOpen) return;
+  if (outlineRefreshTimer !== null) window.clearTimeout(outlineRefreshTimer);
+  outlineRefreshTimer = window.setTimeout(() => {
+    outlineRefreshTimer = null;
+    if (!state.outlineOpen || !editor) return;
+    renderOutline(editor.getHeadings());
+  }, 120);
+}
+
+function setOutlineOpen(open) {
+  const next = Boolean(open);
+  if (next === state.outlineOpen) return;
+  state.outlineOpen = next;
+  els.outlinePanel.hidden = !next;
+  els.outlineButton.classList.toggle("is-active", next);
+  els.outlineButton.setAttribute("aria-expanded", String(next));
+  if (!next) {
+    if (outlineRefreshTimer !== null) {
+      window.clearTimeout(outlineRefreshTimer);
+      outlineRefreshTimer = null;
+    }
+    state.outlineHeadingEls = [];
+    return;
+  }
+  if (isMobile()) setDrawer(true);
+  renderOutline(editor?.getHeadings?.() ?? []);
+  window.requestAnimationFrame(() => updateOutlineActive());
+}
+
 function resetEditorView() {
   state.currentPath = null;
   state.version = null;
@@ -837,6 +1000,7 @@ function resetEditorView() {
   if (editor) editor.setMarkdown("");
   els.canvas.classList.remove("has-note");
   renderBreadcrumb(null);
+  renderOutline([]);
   setStatus("saved");
   highlightCurrent();
   syncUrlToNote(null);
@@ -1467,7 +1631,10 @@ function relocalize() {
   els.themeButton.setAttribute("aria-label", t("sidebar.theme"));
   els.languageButton.title = `${t("sidebar.language")} · ${localeInfo().name}`;
   els.languageButton.setAttribute("aria-label", t("sidebar.language"));
-  if (editor) editor.setPlaceholder(t("editor.placeholder"));
+  if (editor) {
+    editor.setPlaceholder(t("editor.placeholder"));
+    editor.refreshLinks();
+  }
   if (!els.searchDialog.hidden) {
     if (els.searchInput.value.trim()) renderSearchResults(els.searchInput.value);
     else renderSearchHint(t("search.hint"));
@@ -1486,6 +1653,33 @@ els.languageButton.addEventListener("click", () => void pickLanguage());
 els.themeButton.addEventListener("click", () => {
   toggleExplicitTheme();
 });
+
+/* Document outline panel: closed on load, opened from the button left of the note name. */
+let outlineScrollFrame = null;
+els.outlineButton.addEventListener("click", () => setOutlineOpen(!state.outlineOpen));
+els.outlineClose.addEventListener("click", () => {
+  setOutlineOpen(false);
+  els.outlineButton.focus();
+});
+els.outlineList.addEventListener("click", (event) => {
+  const item = event.target.closest(".outline__item");
+  if (!item) return;
+  const index = Number(item.dataset.index);
+  state.outlineJumpAt = Date.now();
+  editor?.goToHeading(index);
+  markOutlineActive(index);
+});
+els.canvas.addEventListener(
+  "scroll",
+  () => {
+    if (!state.outlineOpen || outlineScrollFrame !== null) return;
+    outlineScrollFrame = window.requestAnimationFrame(() => {
+      outlineScrollFrame = null;
+      updateOutlineActive();
+    });
+  },
+  { passive: true },
+);
 
 els.toggleDrawer.addEventListener("click", () => {
   setDrawer(!els.layout.classList.contains("is-collapsed"));
@@ -1650,6 +1844,10 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "Escape" && !els.searchDialog.hidden) closeSearch();
+  if (event.key === "Escape" && state.outlineOpen) {
+    const modalOpen = [...document.querySelectorAll(".dialog-scrim")].some((el) => !el.hidden);
+    if (!modalOpen) setOutlineOpen(false);
+  }
 });
 
 document.addEventListener("localechange", relocalize);

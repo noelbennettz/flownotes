@@ -196,8 +196,11 @@ search index and loses the accounts, so export the notes first.
 - Links are a mark of their own, so `[text](url)` and `<url>` survive a save unchanged and a bare
   URL stays plain text. Three ways to make one: `/link`, `Ctrl/Cmd+Shift+K`, or selecting words and
   pasting a URL or a note path over them. A link to a `.md` file in the same account opens that
-  note in the app (relative to the open note, `/` from the account root); `http(s):` and `mailto:`
-  open in a new tab; `javascript:`, `data:` and protocol-relative destinations are dropped.
+  note in the app (relative to the open note, `/` from the account root);
+  `http(s):` and `mailto:` open in a new tab; `javascript:`, `data:` and protocol-relative
+  destinations are dropped. Existing note links render blue and underlined; a missing target turns
+  red, and hovering either shows a hint with the resolved path. Clicking a missing note link keeps
+  the current note open and shows a notice instead of navigating to a 404.
   Reference-style links are rewritten as inline links on the first save: same link, different
   spelling, so nothing is lost.
 - Footnotes are not supported: markdown-it resolves the definition away, so a `[^1]` reference is
@@ -214,6 +217,12 @@ search index and loses the accounts, so export the notes first.
   left-to-right even when the interface is Arabic, and an Arabic note is right-to-left.
 
 ## Interface
+
+The button to the left of the note name opens a document outline built from the Markdown
+headings, similar to a cloud document's table of contents. It starts closed on every page load;
+opening it lists headings in order, indented by level, marks the heading at the current scroll
+position, and clicking a row scrolls the editor to that heading. Editing headings updates the
+list live, and a note without headings shows an empty hint.
 
 The note on screen is part of the URL: opening a note puts it in the address bar as
 `/?note=folder/note.md`, so reloading, bookmarking or pasting the link elsewhere opens the same

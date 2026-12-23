@@ -48,6 +48,9 @@ Object.entries(languages).forEach(([name, grammar]) => lowlight.register(name, g
 const HIGHLIGHT_MAX_CHARS = 6000;
 const HIGHLIGHT_CACHE_ENTRIES = 40;
 
+/** Plugin key for the link-state decorations (note exists vs missing). */
+const LINK_STATE_KEY = new PluginKey("flownotesLinkState");
+
 function cachedHighlighter(instance) {
   const languages = instance.listLanguages();
   const cache = new Map();
@@ -645,13 +648,17 @@ function remapOffset(oldText, newText, offset) {
  * @param {HTMLElement} options.element container element
  * @param {(markdown: string) => void} [options.onChange] called on every content change (programmatic loads excluded)
  * @param {(state: "start" | "done" | "error") => void} [options.onUpload] paste-upload state
+ * @param {(headings: {level: number, text: string, pos: number}[]) => void} [options.onOutlineChange] headings changed
+ * @param {(href: string) => ({kind?: string, path?: string} | null)} [options.resolveLink] classify link destinations
  */
 export function createEditor({
   element,
   onChange = () => {},
   onUpload = () => {},
+  onOutlineChange = () => {},
   onRequestLink = () => Promise.resolve(null),
   onLinkClick = () => false,
+  resolveLink = () => null,
 }) {
   const menu = document.createElement("div");
   menu.className = "slash-menu";
@@ -659,9 +666,145 @@ export function createEditor({
   menu.setAttribute("role", "listbox");
   document.body.appendChild(menu);
 
+  const linkTooltip = document.createElement("div");
+  linkTooltip.className = "link-tooltip";
+  linkTooltip.id = "link-tooltip";
+  linkTooltip.setAttribute("role", "tooltip");
+  linkTooltip.hidden = true;
+  document.body.append(linkTooltip);
+
   let editor = null;
   let slash = null; // { from, query, items, index }
   let applyingExternal = false;
+  let tooltipAnchor = null;
+
+  const hideLinkTooltip = () => {
+    linkTooltip.hidden = true;
+    linkTooltip.textContent = "";
+    tooltipAnchor = null;
+  };
+
+  const showLinkTooltip = (anchor) => {
+    const text = anchor.dataset.tooltip;
+    if (!text) return;
+    tooltipAnchor = anchor;
+    linkTooltip.textContent = text;
+    linkTooltip.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    const box = linkTooltip.getBoundingClientRect();
+    let top = rect.bottom + 8;
+    if (top + box.height > window.innerHeight - 8) top = Math.max(8, rect.top - box.height - 8);
+    const left = Math.max(
+      8,
+      Math.min(rect.left + rect.width / 2 - box.width / 2, window.innerWidth - box.width - 8),
+    );
+    linkTooltip.style.left = `${Math.round(left)}px`;
+    linkTooltip.style.top = `${Math.round(top)}px`;
+  };
+
+  const buildLinkDecorations = (doc) => {
+    const decorations = [];
+    doc.descendants((node, pos) => {
+      if (!node.isText) return;
+      const link = node.marks.find((mark) => mark.type.name === "link");
+      if (!link) return;
+      const href = link.attrs.href || "";
+      const info = resolveLink(href);
+      if (!info || info.kind === "external") return;
+      const missing = info.kind === "missing";
+      const path = info.path || href;
+      const message = missing ? t("link.missingTooltip", { path }) : t("link.noteTooltip", { path });
+      decorations.push(
+        Decoration.inline(pos, pos + node.nodeSize, {
+          class: `note-link${missing ? " is-missing" : ""}`,
+          title: message,
+          "data-link-state": missing ? "missing" : "ok",
+          "data-tooltip": message,
+        }),
+      );
+    });
+    return DecorationSet.create(doc, decorations);
+  };
+
+  // Rebuilding decorations scans every text node, so only do it when a step can add, remove or
+  // move a link (or when the app asks for a refresh after the tree or language changed). Plain
+  // typing maps the existing decorations through the edit instead.
+  const transactionTouchesLinks = (tr, oldState) => {
+    const hasLinkMark = (node) => Boolean(node.marks && node.marks.some((mark) => mark.type.name === "link"));
+    for (const step of tr.steps) {
+      if (step.mark && step.mark.type.name === "link") return true;
+      if (!step.slice) continue;
+      let touched = false;
+      step.slice.content.descendants((node) => {
+        if (touched) return false;
+        if (hasLinkMark(node)) touched = true;
+        return !touched;
+      });
+      if (touched) return true;
+      if (typeof step.from === "number" && typeof step.to === "number" && step.to > step.from) {
+        oldState.doc.nodesBetween(step.from, Math.min(step.to, oldState.doc.content.size), (node) => {
+          if (touched) return false;
+          if (hasLinkMark(node)) touched = true;
+          return !touched;
+        });
+        if (touched) return true;
+      }
+    }
+    return false;
+  };
+
+  const linkStatePlugin = new Plugin({
+    key: LINK_STATE_KEY,
+    state: {
+      init: (_config, state) => buildLinkDecorations(state.doc),
+      apply: (tr, previous, oldState, newState) => {
+        if (
+          tr.getMeta(LINK_STATE_KEY) === "refresh" ||
+          (tr.docChanged && transactionTouchesLinks(tr, oldState))
+        ) {
+          return buildLinkDecorations(newState.doc);
+        }
+        return previous.map(tr.mapping, tr.doc);
+      },
+    },
+    props: { decorations: (state) => LINK_STATE_KEY.getState(state) },
+  });
+
+  /**
+   * Headings of the open note, in document order, with the ProseMirror position of each
+   * heading node. The outline panel uses the index in this list to jump back into the doc.
+   */
+  function getHeadings() {
+    const headings = [];
+    if (!editor) return headings;
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name !== "heading") return;
+      const text = node.textContent.trim();
+      if (!text) return;
+      headings.push({ level: Number(node.attrs.level) || 1, text, pos });
+    });
+    return headings;
+  }
+
+  function goToHeading(index) {
+    if (!editor) return;
+    const heading = getHeadings()[index];
+    if (!heading) return;
+    const node = editor.view.nodeDOM(heading.pos);
+    const target = node && node.nodeType === 1 ? node : node?.parentElement;
+    try {
+      editor
+        .chain()
+        .focus()
+        .setTextSelection(heading.pos + 1)
+        .run();
+    } catch (error) {
+      /* A position invalidated by a concurrent edit just leaves the selection alone. */
+    }
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ block: "start", inline: "nearest" });
+    }
+  }
 
   const closeMenu = () => {
     slash = null;
@@ -899,6 +1042,12 @@ export function createEditor({
     fileInput.value = "";
   });
 
+  const EditorLink = Link.extend({
+    addProseMirrorPlugins() {
+      return [linkStatePlugin];
+    },
+  });
+
   editor = new Editor({
     element,
     extensions: [
@@ -908,7 +1057,7 @@ export function createEditor({
       TaskList,
       TaskItem.configure({ nested: true }),
       Image.configure({ inline: false, allowBase64: false }),
-      Link,
+      EditorLink,
       Placeholder.configure({ placeholder: t("editor.placeholder") }),
       MarkdownTable.configure({ resizable: false }),
       TableRow,
@@ -949,6 +1098,38 @@ export function createEditor({
   });
 
   keepTextAsWritten(editor.storage.markdown.serializer);
+
+  // A hover may land on the decoration span or anywhere on the anchor around it (the
+  // editor's DOM structure puts the inline decoration inside the <a>).
+  const linkHintTarget = (event) =>
+    event.target.closest?.(".note-link[data-tooltip]") ||
+    event.target.closest?.("a[href]")?.querySelector(".note-link[data-tooltip]") ||
+    null;
+
+  editor.view.dom.addEventListener("mouseover", (event) => {
+    const anchor = linkHintTarget(event);
+    if (!anchor || anchor === tooltipAnchor) return;
+    showLinkTooltip(anchor);
+  });
+  editor.view.dom.addEventListener("mouseout", (event) => {
+    const anchor = linkHintTarget(event);
+    if (!anchor || anchor !== tooltipAnchor) return;
+    const next = event.relatedTarget;
+    if (next && anchor.contains(next)) return;
+    hideLinkTooltip();
+  });
+  editor.view.dom.addEventListener("focusin", (event) => {
+    const anchor = linkHintTarget(event);
+    if (anchor) showLinkTooltip(anchor);
+  });
+  editor.view.dom.addEventListener("focusout", (event) => {
+    const anchor = linkHintTarget(event);
+    if (anchor && anchor === tooltipAnchor) hideLinkTooltip();
+  });
+  document.addEventListener("scroll", hideLinkTooltip, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideLinkTooltip();
+  });
 
   menu.addEventListener("mousedown", (event) => {
     const target = event.target.closest(".slash-menu__item");
@@ -1000,6 +1181,8 @@ export function createEditor({
         /* A structural change can make the old position invalid; leaving the default is safe. */
       }
     }
+    hideLinkTooltip();
+    onOutlineChange(getHeadings());
     closeMenu();
   };
 
@@ -1011,5 +1194,15 @@ export function createEditor({
     editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false));
   }
 
-  return { setMarkdown, setPlaceholder, focus: () => editor.commands.focus("end") };
+  return {
+    setMarkdown,
+    setPlaceholder,
+    focus: () => editor.commands.focus("end"),
+    getHeadings,
+    goToHeading,
+    refreshLinks: () => {
+      hideLinkTooltip();
+      editor.view.dispatch(editor.state.tr.setMeta("addToHistory", false).setMeta(LINK_STATE_KEY, "refresh"));
+    },
+  };
 }

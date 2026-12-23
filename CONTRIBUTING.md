@@ -68,7 +68,7 @@ grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/se
   grep -v -e '127\.0\.0\.1' -e 'localhost'
 ```
 
-The browser-driven checks (`link_ui.py`, `trash_ui.py`, `search.py`, `draft_ui.py`,
+The browser-driven checks (`link_ui.py`, `outline_ui.py`, `trash_ui.py`, `search.py`, `draft_ui.py`,
 `quota_ui.py`, `sync_ui.py`, `ui_check.py`) need `google-chrome` on `PATH` and are meant for a local run;
 they skip with a message when it is absent. `tests/README.md` lists them all.
 
