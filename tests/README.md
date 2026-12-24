@@ -14,6 +14,7 @@ python tests/link_check.py    # Markdown round-trip: links, autolinks, footnotes
 python tests/trash_check.py   # delete -> trash -> restore -> collision -> purge -> settings
 python tests/ops_check.py     # /healthz, read-only data dir, single-process lock, logs, schema
 python tests/uploads.py       # per-account quota, gc-uploads keeping referenced images
+python tests/security_check.py # CSP hashes, body caps, JSON content type, XFF throttle, LIKE isolation
 python tests/paste_checks.py  # pasted tables, pasted HTML tables, highlighting
 python tests/table_corpus.py  # 20 table cases, each edited and saved twice
 ```

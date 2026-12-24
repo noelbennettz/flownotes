@@ -61,6 +61,7 @@ python3 tests/link_check.py
 python3 tests/trash_check.py
 python3 tests/ops_check.py
 python3 tests/uploads.py
+python3 tests/security_check.py
 python3 tests/paste_checks.py
 python3 tests/table_corpus.py
 grep -rn -e 'http://' -e 'https://' app static/app.js static/editor.js static/settings.js \

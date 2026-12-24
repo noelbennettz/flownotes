@@ -41,8 +41,8 @@ the impact you observed is much easier to act on, and therefore usually fixed so
   characters and over-long names.
 - The editor surfaces that take attacker-controlled input: Markdown rendering, the search
   `snippet()` output with its `<mark>` tags, and file names shown in the tree.
-- Image uploads: the MIME allow-list, the 20 MB cap, the generated file names and the
-  authenticated `/uploads/<owner>/<file>` route.
+- Image uploads: the MIME allow-list, magic-byte signature matching, the 20 MB cap, the
+  generated file names and the authenticated `/uploads/<owner>/<file>` route.
 - The container image: anything that lets an attacker who can reach the container gain code
   execution, read another account's data, or escape the mounted `data/` directory.
 

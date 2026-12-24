@@ -4,6 +4,7 @@
       "Body_api_upload_api_upload_post": {
         "properties": {
           "file": {
+            "contentMediaType": "application/octet-stream",
             "format": "binary",
             "title": "File",
             "type": "string"
@@ -262,6 +263,13 @@
       },
       "ValidationError": {
         "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
           "loc": {
             "items": {
               "anyOf": [
@@ -1242,7 +1250,7 @@
     },
     "/uploads/{filename}": {
       "get": {
-        "description": "v1 uploads have no owner folder and stay in the uploads root; signed-in users only.",
+        "description": "v1 uploads have no owner folder and stay in the uploads root.\n\nThat layout predates accounts, so the first administrator owns them; any leftover global\nfile must not be readable by every signed-in account.",
         "operationId": "serve_legacy_upload_uploads__filename__get",
         "parameters": [
           {

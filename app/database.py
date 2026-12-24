@@ -143,6 +143,12 @@ def _derive_title(path: str, content: str) -> str:
     return name[: -len(file_ops.NOTE_SUFFIX)] if name.endswith(file_ops.NOTE_SUFFIX) else name
 
 
+def _like_prefix(prefix: str) -> str:
+    """Escape a path prefix for LIKE: note names may contain `_` or `%` literally."""
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}%"
+
+
 def _delete_rows(conn: sqlite3.Connection, owner: str, path: str) -> None:
     rowids = [
         row[0]
@@ -186,14 +192,14 @@ def delete_note_index(owner: str, path: str) -> None:
     prefix = f"{path.rstrip('/')}/"
     with _lock, connect() as conn:
         rows = conn.execute(
-            "SELECT path FROM notes_fts WHERE owner = ? AND (path = ? OR path LIKE ?)",
-            (owner, path, f"{prefix}%"),
+            "SELECT path FROM notes_fts WHERE owner = ? AND (path = ? OR path LIKE ? ESCAPE '\\')",
+            (owner, path, _like_prefix(prefix)),
         ).fetchall()
         for row in rows:
             _delete_rows(conn, owner, row["path"])
         conn.execute(
-            "DELETE FROM notes_state WHERE owner = ? AND (path = ? OR path LIKE ?)",
-            (owner, path, f"{prefix}%"),
+            "DELETE FROM notes_state WHERE owner = ? AND (path = ? OR path LIKE ? ESCAPE '\\')",
+            (owner, path, _like_prefix(prefix)),
         )
 
 
@@ -217,8 +223,8 @@ def rename_path_index(owner: str, old_path: str, new_path: str) -> None:
     with _lock, connect() as conn:
         rows = conn.execute(
             "SELECT rowid, path, title, content FROM notes_fts "
-            "WHERE owner = ? AND (path = ? OR path LIKE ?)",
-            (owner, old_path, f"{old_prefix}%"),
+            "WHERE owner = ? AND (path = ? OR path LIKE ? ESCAPE '\\')",
+            (owner, old_path, _like_prefix(old_prefix)),
         ).fetchall()
         if rows:
             conn.executemany(
@@ -241,8 +247,8 @@ def rename_path_index(owner: str, old_path: str, new_path: str) -> None:
                 ],
             )
         conn.execute(
-            "DELETE FROM notes_state WHERE owner = ? AND (path = ? OR path LIKE ?)",
-            (owner, old_path, f"{old_prefix}%"),
+            "DELETE FROM notes_state WHERE owner = ? AND (path = ? OR path LIKE ? ESCAPE '\\')",
+            (owner, old_path, _like_prefix(old_prefix)),
         )
         root = file_ops.user_root(owner)
         states = [

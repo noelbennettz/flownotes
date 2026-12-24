@@ -8,11 +8,13 @@ SQLite is only a rebuildable index.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -46,7 +48,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 from pydantic import BaseModel
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 
 from . import database, file_ops, settings, users, welcome
@@ -86,6 +88,29 @@ IMAGE_EXTENSIONS = {
     "image/webp": ".webp",
     "image/avif": ".avif",
 }
+# The first bytes of each accepted format; a declared MIME type the bytes contradict is refused.
+IMAGE_HEAD_BYTES = 512
+
+
+def _matches_image_magic(header: bytes, extension: str) -> bool:
+    """Check the file's leading bytes against the image format its extension names."""
+    if extension == ".png":
+        return header.startswith(b"\x89PNG\r\n\x1a\n")
+    if extension == ".jpg":
+        return header.startswith(b"\xff\xd8\xff")
+    if extension == ".gif":
+        return header.startswith((b"GIF87a", b"GIF89a"))
+    if extension == ".webp":
+        return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+    if extension == ".avif":
+        if len(header) < 12 or header[4:8] != b"ftyp":
+            return False
+        size = int.from_bytes(header[:4], "big")
+        end = min(len(header), size) if size >= 16 else len(header)
+        brands = [header[8:12]]
+        brands.extend(header[offset : offset + 4] for offset in range(16, end - 3, 4))
+        return any(brand in (b"avif", b"avis") for brand in brands)
+    return False
 
 
 def _load_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -484,35 +509,84 @@ class TextGZipMiddleware(GZipMiddleware):
 
 
 # A note is held in memory twice on the way in (JSON body and the decoded string), so a signed-in
-# client could otherwise push a multi-gigabyte body into the process. Uploads have their own
-# 20 MB stream limit; this covers the JSON endpoints that carry note text.
+# client could otherwise push a multi-gigabyte body into the process. Every /api/ body is bounded
+# before FastAPI reads it: note bodies get 8 MB, ordinary JSON 64 KiB, and uploads stream through
+# with a declared length under 20 MB plus multipart framing. Non-empty JSON requests must declare
+# application/json, so a cross-site HTML form cannot reach a JSON handler with a simple request.
 MAX_NOTE_BODY_BYTES = 8 * 1024 * 1024
-_BODY_LIMITED_PREFIX = "/api/note"
+MAX_JSON_BODY_BYTES = 64 * 1024
+# Multipart framing (boundaries, headers) on top of the 20 MB file itself.
+MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 1024 * 1024
+_upload_locks: dict[str, asyncio.Lock] = {}
 
 
-async def _too_large(scope, receive, send):
-    response = JSONResponse(
-        {"detail": f"Note body exceeds the {MAX_NOTE_BODY_BYTES // (1024 * 1024)} MB limit"},
-        status_code=413,
-    )
+async def _reject_request(scope, receive, send, status_code: int, detail: str) -> None:
+    response = JSONResponse({"detail": detail}, status_code=status_code)
     await response(scope, receive, send)
 
 
 class BodyLimitMiddleware:
-    """Answer 413 for an oversized note body instead of reading it into memory.
+    """Bound every /api/ request body before FastAPI parses it.
 
-    The body is read here (up to the limit) and replayed to the app, so the check also covers a
-    chunked request that declares no Content-Length. 8 MB is four times the merge ceiling and
-    far above any note written in a text editor.
+    JSON and note bodies are buffered only up to their limit, then replayed to the app, so the
+    check also covers a chunked request that declares no Content-Length. Uploads are the one
+    body that stays streamed: their declared length is checked before Starlette spools the
+    multipart form to disk, and a missing length is refused rather than buffered.
     """
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not scope["path"].startswith(_BODY_LIMITED_PREFIX):
+        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
             await self.app(scope, receive, send)
             return
+
+        path = scope["path"]
+        headers = Headers(scope=scope)
+        media_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        declared = headers.get("content-length")
+
+        if path == "/api/upload":
+            if media_type != "multipart/form-data":
+                await _reject_request(
+                    scope, receive, send, 415, "Uploads must use multipart/form-data"
+                )
+                return
+            if declared is None:
+                await _reject_request(
+                    scope, receive, send, 411, "Content-Length is required for uploads"
+                )
+                return
+            try:
+                length = int(declared)
+            except ValueError:
+                await _reject_request(scope, receive, send, 400, "Invalid Content-Length")
+                return
+            if length < 0:
+                await _reject_request(scope, receive, send, 400, "Invalid Content-Length")
+                return
+            if length > MAX_UPLOAD_REQUEST_BYTES:
+                await _reject_request(
+                    scope,
+                    receive,
+                    send,
+                    413,
+                    f"Upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit",
+                )
+                return
+            await self.app(scope, receive, send)
+            return
+
+        limit = MAX_NOTE_BODY_BYTES if path == "/api/note" else MAX_JSON_BODY_BYTES
+        if declared is not None:
+            try:
+                length = int(declared)
+            except ValueError:
+                length = None
+            if length is not None and (length < 0 or length > limit):
+                await _reject_request(scope, receive, send, 413, "Request body too large")
+                return
 
         chunks = []
         total = 0
@@ -523,14 +597,25 @@ class BodyLimitMiddleware:
                 return
             body = message.get("body", b"")
             total += len(body)
-            if total > MAX_NOTE_BODY_BYTES:
-                await _too_large(scope, receive, send)
+            if total > limit:
+                await _reject_request(
+                    scope,
+                    receive,
+                    send,
+                    413,
+                    f"Request body exceeds the {limit // 1024} KiB limit",
+                )
                 return
             chunks.append(body)
             if not message.get("more_body", False):
                 break
 
         payload = b"".join(chunks)
+        if payload and media_type != "application/json":
+            await _reject_request(
+                scope, receive, send, 415, "Content-Type must be application/json"
+            )
+            return
         replayed = False
 
         async def replay():
@@ -569,13 +654,10 @@ class SecurityHeadersMiddleware:
                 # revalidated or an upgraded client would keep running the previous CSS/JS.
                 if is_static:
                     headers["Cache-Control"] = "no-cache"
-                # Make the browser enforce same-origin only: the last line of defence.
-                headers["Content-Security-Policy"] = (
-                    "default-src 'self'; img-src 'self' data: blob:; "
-                    "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-                    "connect-src 'self'; font-src 'self'; object-src 'none'; "
-                    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-                )
+                # Make the browser enforce same-origin only: the last line of defence. Inline
+                # scripts are allowed by hash (the theme bootstrap and the login/setup modules),
+                # so no 'unsafe-inline' escape hatch exists for an injected script.
+                headers["Content-Security-Policy"] = _CSP
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
@@ -647,9 +729,10 @@ def _http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, users.UserError):
         return HTTPException(status_code=400, detail=str(exc) or "Account operation failed")
     if isinstance(exc, FileExistsError):
-        return HTTPException(status_code=409, detail=str(exc) or "Already exists")
+        # The message of an OS-level FileExistsError carries the server path; keep it out.
+        return HTTPException(status_code=409, detail="Already exists")
     if isinstance(exc, FileNotFoundError):
-        return HTTPException(status_code=404, detail=str(exc) or "Not found")
+        return HTTPException(status_code=404, detail="Not found")
     if isinstance(exc, OSError) and getattr(exc, "errno", None) == 36:
         return HTTPException(status_code=400, detail="File name or path too long")
     return HTTPException(status_code=500, detail="Operation failed")
@@ -923,6 +1006,32 @@ SETUP_HTML = """<!DOCTYPE html>
 """
 
 
+def _inline_script_hashes(*documents: str) -> list[str]:
+    """CSP hashes of the inline script blocks in the server-rendered pages."""
+    hashes: list[str] = []
+    for document in documents:
+        for match in re.finditer(
+            r"<script\b([^>]*)>(.*?)</script>", document, re.DOTALL | re.IGNORECASE
+        ):
+            if re.search(r"\bsrc\s*=", match.group(1), re.IGNORECASE):
+                continue
+            digest = base64.b64encode(
+                hashlib.sha256(match.group(2).encode("utf-8")).digest()
+            ).decode("ascii")
+            hashes.append(f"'sha256-{digest}'")
+    return list(dict.fromkeys(hashes))
+
+
+_CSP = (
+    "default-src 'self'; img-src 'self' data: blob:; "
+    "style-src 'self' 'unsafe-inline'; "
+    + "script-src 'self' "
+    + " ".join(_inline_script_hashes(_APP_SHELL, LOGIN_HTML, SETUP_HTML))
+    + "; connect-src 'self'; font-src 'self'; object-src 'none'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+
+
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     if users.count_users() == 0:
@@ -985,7 +1094,9 @@ def _client_host(request: Request) -> str:
 
     ``X-Forwarded-For`` is only honoured when the direct peer is listed in
     FLOWNOTES_TRUSTED_PROXIES; otherwise a public client could spoof its address and dodge the
-    per-address limit. The header's first entry is the original client.
+    per-address limit. Each proxy appends the address it saw, so the chain is read right to
+    left and trusted proxy hops are skipped: the first untrusted address is the client, while
+    anything further left was supplied by that client and must not be believed.
     """
     peer = request.client.host if request.client else ""
     if not peer:
@@ -998,11 +1109,20 @@ def _client_host(request: Request) -> str:
         return peer
     if not any(peer_address in network for network in TRUSTED_PROXIES):
         return peer
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    try:
-        return str(ipaddress.ip_address(forwarded))
-    except ValueError:
-        return peer
+    entries = [
+        entry.strip()
+        for entry in request.headers.get("x-forwarded-for", "").split(",")
+        if entry.strip()
+    ]
+    for entry in reversed(entries):
+        try:
+            address = ipaddress.ip_address(entry)
+        except ValueError:
+            # A malformed hop means the chain cannot be trusted; fall back to the peer.
+            return peer
+        if not any(address in network for network in TRUSTED_PROXIES):
+            return str(address)
+    return peer
 
 
 def _throttle_key(request: Request, username: str) -> tuple[str, str]:
@@ -1218,17 +1338,35 @@ def admin_update_user(
     username: str, payload: UpdateUserPayload, admin: users.User = Depends(require_admin)
 ):
     try:
+        # Validate every guard before writing, so a rejected multi-field request cannot
+        # leave an earlier field (a demotion or a password reset) half applied.
+        target = users.get_user(username)
+        if target is None:
+            raise users.UserError("User not found")
+        if payload.disabled and target.username == admin.username:
+            raise users.UserError("You cannot disable your own account")
+        if payload.is_admin is False and target.is_admin and users.admin_count() <= 1:
+            raise users.UserError("At least one administrator must remain")
+        if (
+            payload.disabled is True
+            and not target.disabled
+            and target.is_admin
+            and users.admin_count() <= 1
+        ):
+            raise users.UserError("At least one active administrator must remain")
+        if "quota_mb" in payload.model_fields_set and payload.quota_mb is not None:
+            if payload.quota_mb < 0 or payload.quota_mb > MAX_QUOTA_MB:
+                raise users.UserError(f"The storage limit must be 0 to {MAX_QUOTA_MB} MB")
+        if payload.password and len(payload.password) < users.MIN_PASSWORD:
+            raise users.UserError(f"Password must be at least {users.MIN_PASSWORD} characters")
+
         if payload.password:
             users.set_password(username, payload.password)
         if payload.is_admin is not None:
             users.set_admin(username, payload.is_admin)
         if payload.disabled is not None:
-            if username == admin.username and payload.disabled:
-                raise users.UserError("You cannot disable your own account")
             users.set_disabled(username, payload.disabled)
         if "quota_mb" in payload.model_fields_set:
-            if payload.quota_mb is not None and payload.quota_mb > MAX_QUOTA_MB:
-                raise users.UserError(f"The storage limit cannot exceed {MAX_QUOTA_MB} MB")
             users.set_quota(username, payload.quota_mb)
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
@@ -1501,32 +1639,44 @@ async def api_upload(file: UploadFile = File(...), user: users.User = Depends(re
     root = file_ops.user_uploads(user.username)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     target = root / name
-    quota = _upload_quota_bytes(user)
-    used = file_ops.uploads_bytes(user.username) if quota else 0
-    if quota and used >= quota:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Upload quota reached ({quota // (1024 * 1024)} MB per account)",
-        )
-    total = 0
-    try:
-        async with await open_file(target, "wb") as handle:
-            while chunk := await file.read(UPLOAD_CHUNK):
-                total += len(chunk)
-                if total > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="Image exceeds the 20 MB limit")
-                if quota and used + total > quota:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"Upload quota reached ({quota // (1024 * 1024)} MB per account)",
-                    )
-                await handle.write(chunk)
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
-    if total == 0:
-        target.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="The file is empty")
+    # Serialize an account's uploads so two parallel requests cannot both pass a quota check
+    # against the same pre-write usage and overshoot the cap.
+    lock = _upload_locks.setdefault(user.username, asyncio.Lock())
+    async with lock:
+        quota = _upload_quota_bytes(user)
+        used = file_ops.uploads_bytes(user.username) if quota else 0
+        if quota and used >= quota:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Upload quota reached ({quota // (1024 * 1024)} MB per account)",
+            )
+        total = 0
+        head = b""
+        try:
+            async with await open_file(target, "wb") as handle:
+                while chunk := await file.read(UPLOAD_CHUNK):
+                    total += len(chunk)
+                    if total > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="Image exceeds the 20 MB limit")
+                    if quota and used + total > quota:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Upload quota reached ({quota // (1024 * 1024)} MB per account)",
+                        )
+                    if len(head) < IMAGE_HEAD_BYTES:
+                        head += chunk[: IMAGE_HEAD_BYTES - len(head)]
+                    await handle.write(chunk)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        if total == 0:
+            target.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="The file is empty")
+        if not _matches_image_magic(head, extension):
+            target.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=415, detail="File content does not match the declared image type"
+            )
     return {"url": f"/uploads/{user.username}/{name}", "filename": name}
 
 
@@ -1626,8 +1776,12 @@ def serve_user_upload(owner: str, filename: str, user: users.User = Depends(requ
 
 
 @app.get("/uploads/{filename}")
-def serve_legacy_upload(filename: str, user: users.User = Depends(require_user)):
-    """v1 uploads have no owner folder and stay in the uploads root; signed-in users only."""
+def serve_legacy_upload(filename: str, user: users.User = Depends(require_admin)):
+    """v1 uploads have no owner folder and stay in the uploads root.
+
+    That layout predates accounts, so the first administrator owns them; any leftover global
+    file must not be readable by every signed-in account.
+    """
     candidates = [file_ops.user_uploads(user.username), file_ops.UPLOADS_ROOT]
     for root in candidates:
         try:

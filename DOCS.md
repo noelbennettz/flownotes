@@ -57,7 +57,7 @@ one.
 | `environment.FLOWNOTES_SECRET_KEY` | Cookie signing key. Empty writes a random one to `data/.session-secret`; changing it signs everybody out. |
 | `environment.FLOWNOTES_DATA` | Data directory inside the container, which must match the volume. The example file sets it; `docker-compose.yml` uses the built-in default. |
 | `environment.FLOWNOTES_UID` / `FLOWNOTES_GID` | Owner of `./data`. The entrypoint chowns the mount to it, then drops to it. `0:0` on rootless Docker. |
-| `environment.FLOWNOTES_TRUSTED_PROXIES` | IPs or CIDRs allowed to state the client address in `X-Forwarded-For`; empty ignores the header. Example file only. |
+| `environment.FLOWNOTES_TRUSTED_PROXIES` | IPs or CIDRs allowed to state the client address in `X-Forwarded-For` (read right to left, skipping trusted hops); empty ignores the header. Example file only. |
 | `environment.FLOWNOTES_UPLOAD_QUOTA_MB` | Cap on each account's upload directory in MB; `0` is unlimited. Example file only. |
 | `healthcheck.test` | Calls `/healthz` from inside the container with `python -c`, because the image has no `curl`. |
 | `healthcheck.interval` / `timeout` / `retries` / `start_period` | `30s` / `5s` / `3` / `10s`: `docker compose ps` reports `healthy` shortly after start and `unhealthy` after three failures in a row. |
@@ -248,9 +248,11 @@ rows grow to 44 px, whatever the window width.
 ## API
 
 All `/api/*` routes except `/api/login`, `/api/logout`, `/api/setup` and `/api/setup/status`
-require the session cookie. Payloads are JSON; errors are `{"detail": "…"}` with a matching status
-code. `docs/openapi.json` is generated from the app by `scripts/dump-openapi.py` and CI fails when
-it is stale; the interactive docs are disabled at runtime.
+require the session cookie. Payloads are JSON and every non-empty JSON body must declare
+`Content-Type: application/json` (uploads use `multipart/form-data`); errors are `{"detail": "…"}`
+with a matching status code. `docs/openapi.json` is generated from the app by
+`scripts/dump-openapi.py` and CI fails when it is stale; the interactive docs are disabled at
+runtime.
 
 | Method | Path | Body / query | Notes |
 | --- | --- | --- | --- |
@@ -272,7 +274,7 @@ it is stale; the interactive docs are disabled at runtime.
 | DELETE | `/api/trash` | `?stamp=&path=` | One entry, or the whole trash when both are omitted |
 | POST | `/api/folder` | `{path}` | Creates nested folders |
 | POST | `/api/rename` | `{old_path, new_path}` | Rename and/or move; `409` on collision |
-| POST | `/api/upload` | multipart `file` | PNG/JPEG/GIF/WebP/AVIF, 20 MB; `{url, filename}` |
+| POST | `/api/upload` | multipart `file` | PNG/JPEG/GIF/WebP/AVIF content matching its magic bytes, 20 MB; `{url, filename}` |
 | GET | `/api/search` | `?q=&offset=` | 20 `{path, title, snippet}` per page plus `has_more`; `offset` pages through the rest |
 | POST | `/api/resync` | — | `{updated, removed}` |
 | GET | `/api/export` | — | ZIP of the account's notes; images are not included |
@@ -285,7 +287,7 @@ it is stale; the interactive docs are disabled at runtime.
 
 Uploads are served from `/uploads/<account>/<file>` and require a session; only the owner or an
 administrator may read them. Legacy `/uploads/<file>` links from the single-user layout have no
-owner on disk, so any signed-in account can read them. Move those files into an account folder and
+owner on disk, so only administrators can read them. Move those files into an account folder and
 rewrite the links if that matters for your deployment.
 
 ### Saving and concurrent edits
@@ -448,15 +450,21 @@ separate configuration to remove.
   characters, components over 255 bytes, paths over 1024 characters, and anything whose `resolve()`
   lands outside the account root, symlinks included.
 - The CSP sent with every response is same-origin: `default-src 'self'`, `img-src 'self' data:
-  blob:`, `style-src`/`script-src 'self' 'unsafe-inline'` for the inline theme script and styles,
-  `connect-src 'self'`, `font-src 'self'`, `object-src 'none'`, `base-uri 'none'`,
-  `form-action 'self'` and `frame-ancestors 'none'`.
-- Uploads: MIME allow-list (no SVG, because scripts), server-generated names, 20 MB cap, and an
-  optional per-account cap (`FLOWNOTES_UPLOAD_QUOTA_MB`, 0 means unlimited).
-- Note bodies: `POST`/`PUT /api/note` carry at most 8 MB. The limit is enforced before FastAPI reads
-  the body and also covers a chunked request without `Content-Length`, so a signed-in client cannot
-  push an arbitrarily large body into the process. Over the limit the answer is `413` and the file
-  on disk is untouched.
+  blob:`, `style-src 'self' 'unsafe-inline'` for inline styles and script-set geometry,
+  `script-src 'self'` plus the `sha256` hashes of the inline theme/login/setup scripts (no
+  `'unsafe-inline'` script escape hatch), `connect-src 'self'`, `font-src 'self'`,
+  `object-src 'none'`, `base-uri 'none'`, `form-action 'self'` and `frame-ancestors 'none'`.
+- Uploads: MIME allow-list (no SVG, because scripts), matching magic-byte signature (PNG,
+  JPEG, GIF, WebP, AVIF) checked against the declared type before the file is kept,
+  server-generated names, 20 MB cap, and an optional per-account cap
+  (`FLOWNOTES_UPLOAD_QUOTA_MB`, 0 means unlimited). Uploads must declare `Content-Length` and
+  stay under 20 MB plus 1 MB of multipart framing, so an oversized form is refused before
+  Starlette spools it to disk; one account's uploads are serialized against its quota.
+- Request bodies: every `/api/` body is bounded before FastAPI parses it. Note bodies
+  (`POST`/`PUT /api/note`) allow 8 MB, other JSON bodies 64 KiB, and a chunked JSON body is
+  counted as it arrives; over the limit the answer is `413` and nothing on disk is touched.
+  Non-empty JSON requests must declare `application/json`, so a cross-site HTML form cannot reach
+  a JSON handler with a simple `text/plain` or url-encoded request.
 - The setup wizard creates the first administrator without authentication, which is why
   `FLOWNOTES_SETUP_TOKEN` exists. Set it before exposing the port.
 
@@ -508,9 +516,11 @@ browser that learned HSTS for a bare IP would lock you out of plain-HTTP access.
 Failed sign-ins are counted per client address: 10 per account and 30 per address in five minutes.
 Behind a reverse proxy the app would only see the proxy's address, so set
 `FLOWNOTES_TRUSTED_PROXIES` to a comma-separated list of IPs or CIDRs. Only when the direct peer
-matches that list does the app read the first `X-Forwarded-For` entry; otherwise the header is
-ignored, so a client reaching uvicorn directly cannot spoof its address to dodge the limit. Caddy
-sets the header itself; nginx needs the line above.
+matches that list does the app read `X-Forwarded-For`. It walks the header from right to left,
+skipping trusted proxy addresses, and takes the first untrusted address as the client: anything
+further left can be supplied by the client and is ignored, so a spoofed leading entry cannot dodge
+the limit. Otherwise the header is ignored entirely, so a client reaching uvicorn directly cannot
+spoof its address either. Caddy sets the header itself; nginx needs the line above.
 
 In Docker the proxy reaches the container from the bridge gateway (commonly `172.17.0.1` for the
 default bridge, `172.18.0.1` for a compose network), not from `127.0.0.1`; check with

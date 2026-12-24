@@ -173,11 +173,32 @@ def count_users() -> int:
         return conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
 
 
+def _insert_user(
+    conn: sqlite3.Connection, username: str, password_hash: str, is_admin: bool
+) -> None:
+    conn.execute(
+        "INSERT INTO users (username, password_hash, is_admin, disabled, created_at, token_version) "
+        "VALUES (?, ?, ?, 0, ?, 1)",
+        (username, password_hash, 1 if is_admin else 0, time.time()),
+    )
+
+
 def create_first_admin(username: str, password: str) -> User:
-    """Create the first administrator only when there are no accounts, so it cannot be used to escalate privileges."""
-    if count_users() > 0:
-        raise UserError("Already initialized")
-    return create_user(username, password, is_admin=True)
+    """Create the first administrator only when there are no accounts, atomically.
+
+    The emptiness check and the insert run inside one database lock and transaction, so two
+    concurrent first-run setup requests cannot both create an administrator.
+    """
+    clean = file_ops.sanitize_username(username)
+    password_hash = hash_password(password)
+    with database._lock, database.connect() as conn:
+        if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+            raise UserError("Already initialized")
+        try:
+            _insert_user(conn, clean, password_hash, True)
+        except sqlite3.IntegrityError as exc:
+            raise UserError("Already initialized") from exc
+    return get_user(clean)  # type: ignore[return-value]
 
 
 def get_user(username: str) -> User | None:
@@ -220,15 +241,14 @@ def authenticate(username: str, password: str) -> User | None:
 
 def create_user(username: str, password: str, *, is_admin: bool = False) -> User:
     clean = file_ops.sanitize_username(username)
-    if get_user(clean) is not None:
-        raise UserError(f"User {clean} already exists")
     password_hash = hash_password(password)
     with database._lock, database.connect() as conn:
-        conn.execute(
-            "INSERT INTO users (username, password_hash, is_admin, disabled, created_at, token_version) "
-            "VALUES (?, ?, ?, 0, ?, 1)",
-            (clean, password_hash, 1 if is_admin else 0, time.time()),
-        )
+        if conn.execute("SELECT 1 FROM users WHERE username = ?", (clean,)).fetchone():
+            raise UserError(f"User {clean} already exists")
+        try:
+            _insert_user(conn, clean, password_hash, is_admin)
+        except sqlite3.IntegrityError as exc:
+            raise UserError(f"User {clean} already exists") from exc
     return get_user(clean)  # type: ignore[return-value]
 
 
@@ -273,7 +293,7 @@ def set_disabled(username: str, disabled: bool) -> None:
     user = get_user(clean)
     if user is None:
         raise UserError("User not found")
-    if disabled and user.is_admin and admin_count() <= 1:
+    if disabled and not user.disabled and user.is_admin and admin_count() <= 1:
         raise UserError("At least one active administrator must remain")
     with database._lock, database.connect() as conn:
         conn.execute(
